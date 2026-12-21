@@ -1,36 +1,44 @@
 # Plotcollector
 
-Plotcollector is a Python module that provides a simple GUI to collect all matplotlib figures into a single interactive window and save them in a PowerPoint Presentation or PDF file by the simple press of a button. 
-
-plotcollector is most useful when dealing with many plots where the sheer amount of individual windows is unmanageable and yet interactivity is needed.
+Plotcollector collects Matplotlib figures into one window so you can browse and interact with them without a window per figure.
 
 ## Installation
-
-Use the package manager [pip](https://pip.pypa.io/en/stable/) to install plotcollector.
 
 ```bash
 pip install plotcollector
 ```
 
 ## Usage
+
 ```python
+import matplotlib.pyplot as plt
 import plotcollector as plc
 
-#this goes after all figures have been created
-#Note the rest of the script won't continue until the
-#plotcollector window is closed
+fig, ax = plt.subplots()
+ax.plot([0, 1], [0, 1])
+ax.set_title("Example")
+
+fig.g = "Group name"          # optional: groups plots in the list
+fig.d = "Example description"  # optional: used for the plot name
+
 plc.view()
 ```
-## Using the Spyder IDE
 
-Running PyQt apps in spyder currently results in incorrect sys exit behaviour when the IPython Console Graphics Backend is not set as "Inline".
-To make sure plotcollector operates correctly in spyder be sure to change the graphics backend as:
-```
-Tools -> Preferences --> IPython Console -> Graphics --> Graphics Backend as Inline
-```
+`plc.view()` takes all open pyplot figures, closes their pyplot windows, and shows them in a single viewer. Select a figure in the list on the right to view it with Matplotlib's toolbar. Closing the viewer closes the collected figures. `plc.view()` returns when the viewer closes.
 
-## Contributing
-Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+Figures with the same `fig.g` value are grouped under a collapsible group. The **Plot names** dropdown chooses how list items are named:
+
+- **Auto** (default): description (`fig.d`), then `ylabel vs xlabel`, then title, then `Figure N`
+- **Description**
+- **Y vs X**
+- **Title**
+
+If the chosen field is missing, the name falls back to the Auto order.
+
+The viewer takes its background colour from the first figure's facecolor. The plot list and naming dropdown use slightly different tones of that colour for separation. Drag the hairline separator to resize the plot list.
+
+Figures stay live while the viewer is open, so memory use grows with the number and size of collected figures. If there are no open pyplot figures, `plc.view()` returns without opening a window.
 
 ## License
-[MIT License]
+
+[MIT License](LICENSE)
