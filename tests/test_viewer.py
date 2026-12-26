@@ -93,7 +93,7 @@ from plotcollector import plotcollector as pc
 for _ in range(2):
     plt.figure().add_subplot().plot([0, 1], [0, 1])
 
-app = QtWidgets.QApplication.instance()
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 other = QtWidgets.QWidget()
 other.deleteLater()
 pc._take_figures()
