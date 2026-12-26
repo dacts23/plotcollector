@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -16,6 +16,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest .
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
       - name: Build distributions
         run: |
           python -m pip install --upgrade build
@@ -24,6 +30,11 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
+      - name: Attach distributions to GitHub release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber
 
   publish:
     needs: build

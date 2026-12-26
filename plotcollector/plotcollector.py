@@ -10,74 +10,84 @@ from matplotlib.backends.backend_qtagg import (
 )
 
 
+def _uses_owner(value, owners):
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if any(item is owner for owner in owners):
+            return True
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        bound = getattr(item, "__self__", None)
+        if bound is not None:
+            pending.append(bound)
+        for cell in getattr(item, "__closure__", None) or ():
+            try:
+                pending.append(cell.cell_contents)
+            except ValueError:
+                pass
+    return False
+
+
+def _disconnect_owned(registry, owners):
+    for callbacks in list(registry.callbacks.values()):
+        for callback_id, callback in list(callbacks.items()):
+            func = callback()
+            if func is not None and _uses_owner(func, owners):
+                registry.disconnect(callback_id)
+
+
 def _take_figures():
     figures = []
     windows = []
     for number in plt.get_fignums():
         figure = plt.figure(number)
         manager = getattr(figure.canvas, "manager", None)
+        if manager is not None:
+            owners = tuple(
+                obj
+                for obj in (manager, getattr(manager, "toolbar", None))
+                if obj is not None
+            )
+            _disconnect_owned(figure._canvas_callbacks, owners)
+            _disconnect_owned(figure._axobservers, owners)
         window = getattr(manager, "window", None)
         figures.append(figure)
         plt.close(figure)
         if window is not None:
             window.deleteLater()
             windows.append(window)
-    if windows:
+    for window in windows:
         QtCore.QCoreApplication.sendPostedEvents(
-            None, QtCore.QEvent.Type.DeferredDelete
+            window, QtCore.QEvent.Type.DeferredDelete
         )
     return figures
 
 
 _NAMING_MODES = ("Auto", "Description", "Y vs X", "Title")
+_GROUP_NAME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
+_NAMING_HELP = {
+    "Auto": "Use description, then Y vs X, then title, then Figure N when available.",
+    "Description": "Use the figure description (fig.d); fall back to Auto if missing.",
+    "Y vs X": "Use ylabel vs xlabel; fall back to Auto if either label is missing.",
+    "Title": "Use the figure or axes title; fall back to Auto if missing.",
+}
 
 
-def _mix(first, second, amount):
-    red, green, blue = (
-        round(a + (b - a) * amount)
-        for a, b in zip(first.getRgb()[:3], second.getRgb()[:3])
-    )
-    return QtGui.QColor(red, green, blue)
-
-
-def _relative_luminance(color):
-    channels = [color.redF(), color.greenF(), color.blueF()]
-    linear = [
-        value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
-        for value in channels
-    ]
-    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-
-
-def _contrast_ratio(first, second):
-    high, low = sorted(
-        (_relative_luminance(first), _relative_luminance(second)), reverse=True
-    )
-    return (high + 0.05) / (low + 0.05)
-
-
-def _theme_colors(figure):
-    red, green, blue, alpha = (
-        figure.get_facecolor() if figure is not None else (1, 1, 1, 1)
-    )
-    red = red * alpha + (1 - alpha)
-    green = green * alpha + (1 - alpha)
-    blue = blue * alpha + (1 - alpha)
-    base = QtGui.QColor.fromRgbF(red, green, blue)
-    dark_text = QtGui.QColor("#181b20")
-    light_text = QtGui.QColor("#f5f7fa")
-    light_theme = _contrast_ratio(base, dark_text) >= _contrast_ratio(base, light_text)
-    text = dark_text if light_theme else light_text
+def _theme_colors():
     return {
-        "base": base,
-        "text": text,
-        "surface": _mix(base, text, 0.055 if light_theme else 0.08),
-        "control": _mix(base, text, 0.105 if light_theme else 0.14),
-        "hover": _mix(base, text, 0.15 if light_theme else 0.19),
-        "border": _mix(base, text, 0.20 if light_theme else 0.25),
-        "muted": _mix(base, text, 0.45),
-        "highlight": QtGui.QColor("#2563eb" if light_theme else "#60a5fa"),
-        "highlight_text": QtGui.QColor("#ffffff" if light_theme else "#0b1220"),
+        "base": QtGui.QColor("#f1f3f5"),
+        "text": QtGui.QColor("#181b20"),
+        "surface": QtGui.QColor("#e8ebee"),
+        "control": QtGui.QColor("#dfe3e8"),
+        "hover": QtGui.QColor("#d5dae0"),
+        "border": QtGui.QColor("#797b7f"),
+        "muted": QtGui.QColor("#8f9295"),
+        "highlight": QtGui.QColor("#a9c9ec"),
+        "highlight_text": QtGui.QColor("#181b20"),
+        "focus": QtGui.QColor("#2563eb"),
     }
 
 
@@ -127,16 +137,77 @@ def _figure_label(figure, mode):
     return _auto_label(figure)
 
 
+class _FigureCanvas(FigureCanvasQTAgg):
+    def __init__(self, figure, focus_color):
+        super().__init__(figure)
+        self._focus_color = focus_color
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.hasFocus():
+            painter = QtGui.QPainter(self)
+            painter.setPen(QtGui.QPen(self._focus_color, 2))
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+
+
 class _FigurePage(QtWidgets.QWidget):
-    def __init__(self, figure, parent=None):
+    def __init__(self, figure, focus_color, parent=None):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.canvas = FigureCanvasQTAgg(figure)
+        self.canvas = _FigureCanvas(figure, focus_color)
+        self.canvas.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.canvas.setAccessibleName("Plot canvas")
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        for button in self.toolbar.findChildren(QtWidgets.QToolButton):
+            action = button.defaultAction()
+            label = ""
+            if action is not None:
+                text = action.toolTip() or action.text()
+                label = text.splitlines()[0] if text else ""
+            if not label:
+                label = "More tools"
+            button.setAccessibleName(label)
+            button.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+            if not button.toolTip():
+                button.setToolTip(label)
+            button.installEventFilter(self)
+            self._sync_toolbar_button(button)
         layout.addWidget(self.toolbar)
         layout.addWidget(self.canvas, 1)
+
+    @staticmethod
+    def _sync_toolbar_button(button):
+        if button.isEnabled():
+            if button.graphicsEffect() is not None:
+                button.setGraphicsEffect(None)
+            button._opacity_effect = None
+            return
+        if not isinstance(
+            button.graphicsEffect(), QtWidgets.QGraphicsOpacityEffect
+        ):
+            effect = QtWidgets.QGraphicsOpacityEffect(button)
+            effect.setOpacity(0.35)
+            button._opacity_effect = effect
+            button.setGraphicsEffect(effect)
+
+    def eventFilter(self, watched, event):
+        if (
+            event.type() == QtCore.QEvent.Type.EnabledChange
+            and isinstance(watched, QtWidgets.QToolButton)
+        ):
+            self._sync_toolbar_button(watched)
+        return super().eventFilter(watched, event)
 
     def release(self):
         # Drop canvas callbacks so queued events cannot reach widgets being deleted.
@@ -174,45 +245,80 @@ class _PageStack(QtWidgets.QWidget):
         super().resizeEvent(event)
 
 
-class _TreeItemDelegate(QtWidgets.QStyledItemDelegate):
-    def __init__(self, highlight, parent=None):
-        super().__init__(parent)
-        self._highlight = highlight
+class _PlotTree(QtWidgets.QTreeWidget):
+    def keyPressEvent(self, event):
+        item = self.currentItem()
+        if (
+            event.key() == QtCore.Qt.Key.Key_Space
+            and item is not None
+            and item.data(0, QtCore.Qt.ItemDataRole.UserRole) is None
+        ):
+            item.setExpanded(not item.isExpanded())
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
-    def paint(self, painter, option, index):
-        opt = QtWidgets.QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        if opt.state & QtWidgets.QStyle.StateFlag.State_Selected:
-            painter.save()
-            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(self._highlight)
-            painter.drawRoundedRect(opt.rect, 3, 3)
-            painter.restore()
-        super().paint(painter, option, index)
+    def mousePressEvent(self, event):
+        if (
+            event.type() == QtCore.QEvent.Type.MouseButtonPress
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+        ):
+            item = self.itemAt(event.position().toPoint())
+            if item is not None and item.data(0, QtCore.Qt.ItemDataRole.UserRole) is None:
+                item.setExpanded(not item.isExpanded())
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
 
 class _SidebarHandle(QtWidgets.QWidget):
     line_width = 1
+    step = 16
 
-    def __init__(self, background, line_color, on_drag, parent=None):
+    def __init__(self, line_color, focus_color, on_drag, on_reset, parent=None):
         super().__init__(parent)
-        self._background = background
         self._line_color = line_color
+        self._focus_color = focus_color
         self._on_drag = on_drag
+        self._on_reset = on_reset
         self._drag_x = None
-        self.setFixedWidth(7)
+        self._hovered = False
+        self.setFixedWidth(24)
         self.setCursor(QtCore.Qt.CursorShape.SplitHCursor)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Resize plot list")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
-        painter.fillRect(self.rect(), self._background)
-        x = self.width() // 2
-        painter.setPen(self._line_color)
-        painter.drawLine(x, 0, x, self.height())
+        focused = self.hasFocus()
+        thickness = 2 if self._hovered or focused else self.line_width
+        color = self._focus_color if focused else self._line_color
+        painter.fillRect(
+            self.width() - thickness, 0, thickness, self.height(), color
+        )
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.setFocus()
             self._drag_x = event.globalPosition().x()
             event.accept()
             return
@@ -234,8 +340,28 @@ class _SidebarHandle(QtWidgets.QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._on_reset()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key.Key_Left:
+            self._on_drag(-self.step)
+            event.accept()
+            return
+        if event.key() == QtCore.Qt.Key.Key_Right:
+            self._on_drag(self.step)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class _Viewer(QtWidgets.QMainWindow):
+    closed = QtCore.Signal()
+
     def __init__(self, figures):
         super().__init__()
         self.setWindowTitle("Plotcollector")
@@ -244,7 +370,8 @@ class _Viewer(QtWidgets.QMainWindow):
         self._pages = {}
         self._plot_items = {}
         self._groups = {}
-        self._apply_theme(self._figures[0] if self._figures else None)
+        self._plot_min_width = 460
+        self._apply_theme()
 
         central = QtWidgets.QWidget()
         layout = QtWidgets.QHBoxLayout(central)
@@ -253,34 +380,49 @@ class _Viewer(QtWidgets.QMainWindow):
 
         self._stack = _PageStack()
         self._separator = _SidebarHandle(
-            self._theme_colors["base"],
             self._theme_colors["border"],
+            self._theme_colors["focus"],
             self._resize_sidebar,
+            self._reset_sidebar,
+            central,
         )
 
         sidebar = QtWidgets.QWidget()
         self._sidebar = sidebar
-        sidebar.setFixedWidth(240)
+        sidebar.installEventFilter(self)
+        self._set_sidebar_width(240)
         sidebar_layout = QtWidgets.QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(8, 8, 8, 8)
         sidebar_layout.setSpacing(4)
-        sidebar_layout.addWidget(QtWidgets.QLabel("Plot names"))
+        names_label = QtWidgets.QLabel("Plot names")
         self._names = QtWidgets.QComboBox()
+        self._names.setAccessibleName("Plot names")
+        self._names.setAccessibleDescription(
+            "Plot naming mode. Auto uses description, then Y vs X, then title, "
+            "then Figure N. Missing fields fall back to Auto."
+        )
+        self._names.setToolTip(
+            "Choose how plot names are built; missing fields fall back to Auto"
+        )
+        names_label.setBuddy(self._names)
         self._names.addItems(_NAMING_MODES)
+        for index, mode in enumerate(_NAMING_MODES):
+            self._names.setItemData(
+                index, _NAMING_HELP[mode], QtCore.Qt.ItemDataRole.ToolTipRole
+            )
+        sidebar_layout.addWidget(names_label)
         sidebar_layout.addWidget(self._names)
-        self._tree = QtWidgets.QTreeWidget()
+        self._tree = _PlotTree()
         self._tree.setHeaderHidden(True)
+        self._tree.setExpandsOnDoubleClick(False)
+        self._tree.setRootIsDecorated(False)
         self._tree.setUniformRowHeights(True)
         self._tree.setIndentation(8)
         self._tree._style = QtWidgets.QStyleFactory.create("Fusion")
         self._tree.setStyle(self._tree._style)
-        self._tree.setItemDelegate(
-            _TreeItemDelegate(self._theme_colors["highlight"], self._tree)
-        )
         sidebar_layout.addWidget(self._tree, 1)
 
         layout.addWidget(self._stack, 1)
-        layout.addWidget(self._separator)
         layout.addWidget(sidebar)
         self.setCentralWidget(central)
 
@@ -289,10 +431,15 @@ class _Viewer(QtWidgets.QMainWindow):
             if group_name:
                 group_item = self._groups.get(group_name)
                 if group_item is None:
-                    group_item = QtWidgets.QTreeWidgetItem(self._tree, [group_name])
+                    group_item = QtWidgets.QTreeWidgetItem(self._tree, [f"▸ {group_name}"])
                     group_item.setFlags(
                         group_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsSelectable
                     )
+                    font = group_item.font(0)
+                    font.setBold(True)
+                    group_item.setFont(0, font)
+                    group_item.setToolTip(0, group_name)
+                    group_item.setData(0, _GROUP_NAME_ROLE, group_name)
                     self._groups[group_name] = group_item
                 item = QtWidgets.QTreeWidgetItem(
                     group_item, [_figure_label(figure, "Auto")]
@@ -302,15 +449,21 @@ class _Viewer(QtWidgets.QMainWindow):
                     self._tree, [_figure_label(figure, "Auto")]
                 )
             item.setData(0, QtCore.Qt.ItemDataRole.UserRole, index)
+            item.setToolTip(0, item.text(0))
             self._plot_items[index] = item
 
         self._tree.currentItemChanged.connect(self._select_item)
+        self._tree.itemExpanded.connect(self._update_group_label)
+        self._tree.itemCollapsed.connect(self._update_group_label)
         self._names.currentTextChanged.connect(self._rename)
+        self.setTabOrder(self._names, self._tree)
+        self.setTabOrder(self._tree, self._separator)
         if self._figures:
             self._tree.setCurrentItem(self._plot_items[0])
+        self._tree.setFocus()
 
-    def _apply_theme(self, figure):
-        colors = _theme_colors(figure)
+    def _apply_theme(self):
+        colors = _theme_colors()
         self._theme_colors = colors
         palette = QtGui.QPalette()
         role = QtGui.QPalette.ColorRole
@@ -322,13 +475,13 @@ class _Viewer(QtWidgets.QMainWindow):
             (role.Text, colors["text"]),
             (role.Button, colors["control"]),
             (role.ButtonText, colors["text"]),
-            (role.BrightText, colors["highlight_text"]),
+            (role.BrightText, colors["focus"]),
             (role.Highlight, colors["highlight"]),
             (role.HighlightedText, colors["highlight_text"]),
             (role.ToolTipBase, colors["control"]),
             (role.ToolTipText, colors["text"]),
             (role.PlaceholderText, colors["muted"]),
-            (role.Link, colors["highlight"]),
+            (role.Link, colors["focus"]),
             (role.Mid, colors["border"]),
             (role.Dark, colors["muted"]),
         ):
@@ -353,15 +506,17 @@ class _Viewer(QtWidgets.QMainWindow):
                 outline: 0;
             }}
             QTreeWidget::item {{
-                padding: 2px 2px;
-                border-radius: 3px;
+                padding: 6px 2px;
             }}
             QTreeWidget::item:hover {{
                 background-color: {c["hover"]};
             }}
             QTreeWidget::item:selected {{
-                background-color: transparent;
-                color: {c["highlight_text"]};
+                background-color: {c["highlight"]};
+                color: {c["text"]};
+            }}
+            QTreeWidget:focus {{
+                border: 1px solid {c["focus"]};
             }}
             QComboBox {{
                 background-color: {c["control"]};
@@ -373,6 +528,9 @@ class _Viewer(QtWidgets.QMainWindow):
             QComboBox:hover {{
                 background-color: {c["hover"]};
             }}
+            QComboBox:focus {{
+                border: 1px solid {c["focus"]};
+            }}
             QComboBox QAbstractItemView {{
                 background-color: {c["control"]};
                 color: {c["text"]};
@@ -381,9 +539,21 @@ class _Viewer(QtWidgets.QMainWindow):
                 selection-color: {c["highlight_text"]};
                 outline: 0;
             }}
+            QComboBox QAbstractItemView::item {{
+                padding: 6px 6px;
+            }}
+            QComboBox QAbstractItemView::item:selected {{
+                background-color: {c["highlight"]};
+                color: {c["highlight_text"]};
+            }}
+            QComboBox QAbstractItemView::item:hover:!selected {{
+                background-color: {c["hover"]};
+                color: {c["text"]};
+            }}
             QToolBar {{
                 background-color: {c["base"]};
-                border: none;
+                border: 0;
+                border-bottom: 1px solid {c["border"]};
                 spacing: 2px;
             }}
             QToolButton {{
@@ -400,13 +570,71 @@ class _Viewer(QtWidgets.QMainWindow):
                 background-color: {c["control"]};
                 border-color: {c["border"]};
             }}
+            QToolButton:focus {{
+                background-color: {c["hover"]};
+                border-color: {c["focus"]};
+            }}
+            QScrollBar:vertical {{
+                background-color: {c["surface"]};
+                width: 12px;
+                margin: 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background-color: {c["border"]};
+                min-height: 32px;
+                border-radius: 4px;
+                margin: 2px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background-color: {c["focus"]};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background-color: transparent;
+            }}
+            QScrollBar:horizontal {{
+                background-color: {c["surface"]};
+                height: 12px;
+                margin: 0;
+            }}
+            QScrollBar::handle:horizontal {{
+                background-color: {c["border"]};
+                min-width: 32px;
+                border-radius: 4px;
+                margin: 2px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background-color: {c["focus"]};
+            }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+                width: 0px;
+            }}
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+                background-color: transparent;
+            }}
             """
         )
 
+    def _max_sidebar_width(self):
+        return max(180, self.width() - self._plot_min_width)
+
     def _resize_sidebar(self, delta):
-        maximum = max(180, self.width() - 360)
+        maximum = self._max_sidebar_width()
         width = max(180, min(self._sidebar.width() - delta, maximum))
+        self._set_sidebar_width(width)
+
+    def _reset_sidebar(self):
+        self._set_sidebar_width(min(240, self._max_sidebar_width()))
+
+    def _set_sidebar_width(self, width):
         self._sidebar.setFixedWidth(width)
+        self.setMinimumWidth(width + self._plot_min_width)
+        self._separator.setAccessibleDescription(
+            f"Plot list width: {width} pixels. Use Left and Right arrow keys to resize. "
+            "Double-click to reset to 240 pixels."
+        )
 
     def _select_item(self, current, _previous):
         if current is None:
@@ -420,13 +648,44 @@ class _Viewer(QtWidgets.QMainWindow):
             return
         page = self._pages.get(row)
         if page is None:
-            page = _FigurePage(self._figures[row], self._stack)
+            page = _FigurePage(
+                self._figures[row], self._theme_colors["focus"], self._stack
+            )
             self._pages[row] = page
         self._stack.set_current(page)
 
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "_sidebar", None) and event.type() in (
+            QtCore.QEvent.Type.Move,
+            QtCore.QEvent.Type.Resize,
+            QtCore.QEvent.Type.Show,
+        ):
+            self._position_separator()
+        return super().eventFilter(watched, event)
+
+    def _position_separator(self):
+        central = self.centralWidget()
+        if central is None:
+            return
+        self._separator.setGeometry(
+            self._sidebar.x() - self._separator.width(),
+            self._sidebar.y(),
+            self._separator.width(),
+            self._sidebar.height(),
+        )
+        self._separator.raise_()
+
+    def _update_group_label(self, item):
+        name = item.data(0, _GROUP_NAME_ROLE)
+        if name is not None:
+            arrow = "▾" if item.isExpanded() else "▸"
+            item.setText(0, f"{arrow} {name}")
+
     def _rename(self, mode):
         for index, item in self._plot_items.items():
-            item.setText(0, _figure_label(self._figures[index], mode))
+            label = _figure_label(self._figures[index], mode)
+            item.setText(0, label)
+            item.setToolTip(0, label)
 
     def _release(self):
         self._stack.set_current(None)
@@ -441,6 +700,7 @@ class _Viewer(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         self._release()
         super().closeEvent(event)
+        self.closed.emit()
 
 
 def view():
@@ -448,6 +708,8 @@ def view():
     if not figures:
         return
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    loop = QtCore.QEventLoop()
     viewer = _Viewer(figures)
+    viewer.closed.connect(loop.quit)
     viewer.show()
-    app.exec()
+    loop.exec()

@@ -35,7 +35,7 @@ Figures with the same `fig.g` value are grouped under a collapsible group. The *
 
 If the chosen field is missing, the name falls back to the Auto order.
 
-The viewer takes its background colour from the first figure's facecolor. The plot list and naming dropdown use slightly different tones of that colour for separation. Drag the hairline separator to resize the plot list.
+The app uses a fixed light-gray theme, with flat full-width selection and hover bars, a 1px hairline between the figure and the controls, and a hairline sidebar separator. Drag the separator to resize the list, or double-click it to reset. Use Left and Right arrow keys on a focused group header to collapse or expand it.
 
 Figures stay live while the viewer is open, so memory use grows with the number and size of collected figures. If there are no open pyplot figures, `plc.view()` returns without opening a window.
 
