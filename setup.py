@@ -1,7 +1,7 @@
 from setuptools import find_packages, setup
 from os import path
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 DESCRIPTION = 'Matplotlib figure viewer GUI'
 this_directory = path.abspath(path.dirname(__file__))
 with open(path.join(this_directory, 'README.md'), encoding='utf-8') as f:
@@ -19,7 +19,8 @@ setup(
         long_description_content_type='text/markdown',
         packages=find_packages(),
         include_package_data=True,
-        install_requires=["PySide6", "matplotlib"],
+        python_requires=">=3.9",
+        install_requires=["PySide6", "matplotlib>=3.8"],
         keywords=['python', 'plotcollector', "matplotlib", "GUI"],
         classifiers=[
             "Development Status :: 4 - Beta",

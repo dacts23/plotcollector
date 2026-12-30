@@ -1,13 +1,24 @@
 import sys
 
-# Import PySide6 first so Matplotlib's Qt backend selects PySide6 when another binding is installed.
-from PySide6 import QtCore, QtGui, QtWidgets
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
     NavigationToolbar2QT,
 )
+from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
+
+from .theme import (
+    THEMES,
+    build_palette,
+    build_stylesheet,
+    make_svg_icon,
+    make_svg_pixmap,
+)
+
+_QShortcut = getattr(QtGui, "QShortcut", None) or QtWidgets.QShortcut
+_STYLE_STATE = getattr(QtWidgets.QStyle, "StateFlag", QtWidgets.QStyle)
+_FONT_WEIGHT = getattr(QtGui.QFont, "Weight", QtGui.QFont)
 
 
 def _uses_owner(value, owners):
@@ -56,7 +67,7 @@ def _take_figures():
         window = getattr(manager, "window", None)
         figures.append(figure)
         plt.close(figure)
-        if window is not None:
+        if isinstance(window, QtCore.QObject):
             window.deleteLater()
             windows.append(window)
     for window in windows:
@@ -66,33 +77,51 @@ def _take_figures():
     return figures
 
 
-_NAMING_MODES = ("Auto", "Description", "Y vs X", "Title")
+_SEGMENT_ITEMS = (
+    ("Auto", "Auto"),
+    ("Desc", "Description"),
+    ("Y vs X", "Y vs X"),
+    ("Title", "Title"),
+)
 _GROUP_NAME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
+_ROLE_IS_GROUP = int(QtCore.Qt.ItemDataRole.UserRole) + 10
+_ROLE_COUNT = int(QtCore.Qt.ItemDataRole.UserRole) + 11
 _NAMING_HELP = {
     "Auto": "Use description, then Y vs X, then title, then Figure N when available.",
     "Description": "Use the figure description (fig.d); fall back to Auto if missing.",
     "Y vs X": "Use ylabel vs xlabel; fall back to Auto if either label is missing.",
     "Title": "Use the figure or axes title; fall back to Auto if missing.",
 }
-
-
-def _theme_colors():
-    return {
-        "base": QtGui.QColor("#f1f3f5"),
-        "text": QtGui.QColor("#181b20"),
-        "surface": QtGui.QColor("#e8ebee"),
-        "control": QtGui.QColor("#dfe3e8"),
-        "hover": QtGui.QColor("#d5dae0"),
-        "border": QtGui.QColor("#797b7f"),
-        "muted": QtGui.QColor("#8f9295"),
-        "highlight": QtGui.QColor("#a9c9ec"),
-        "highlight_text": QtGui.QColor("#181b20"),
-        "focus": QtGui.QColor("#2563eb"),
-    }
+_SIDEBAR_MIN_WIDTH = 250
+_SIDEBAR_MAX_WIDTH = 420
+_SIDEBAR_DEFAULT_WIDTH = 300
+_PLOT_MIN_WIDTH = 460
+# Horizontal stage margins (12*2) + plot card margins (10*2) + 2px card border.
+_STAGE_CHROME_W = 46
+_STAGE_MIN_WIDTH = _PLOT_MIN_WIDTH + _STAGE_CHROME_W
+_TOOLBAR_ACTION_KEYS = (
+    "home",
+    "back",
+    "forward",
+    "pan",
+    "zoom",
+    "configure_subplots",
+    "save_figure",
+)
 
 
 def _text(value):
     return "" if value is None else str(value).strip()
+
+
+def _local_point(event):
+    position = getattr(event, "position", None)
+    return position().toPoint() if position is not None else event.pos()
+
+
+def _global_x(event):
+    position = getattr(event, "globalPosition", None)
+    return position().x() if position is not None else event.globalPos().x()
 
 
 def _figure_title(figure):
@@ -142,6 +171,10 @@ class _FigureCanvas(FigureCanvasQTAgg):
         super().__init__(figure)
         self._focus_color = focus_color
 
+    def set_focus_color(self, color):
+        self._focus_color = color
+        self.update()
+
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.update()
@@ -160,60 +193,65 @@ class _FigureCanvas(FigureCanvasQTAgg):
 
 
 class _FigurePage(QtWidgets.QWidget):
-    def __init__(self, figure, focus_color, parent=None):
+    def __init__(
+        self,
+        figure,
+        focus_color,
+        on_motion=None,
+        on_toolbar_state=None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self._on_motion = on_motion
+        self._on_toolbar_state = on_toolbar_state
+        self._action_connections = []
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.canvas = _FigureCanvas(figure, focus_color)
         self.canvas.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.canvas.setAccessibleName("Plot canvas")
+        self.canvas.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
-        for button in self.toolbar.findChildren(QtWidgets.QToolButton):
-            action = button.defaultAction()
-            label = ""
-            if action is not None:
-                text = action.toolTip() or action.text()
-                label = text.splitlines()[0] if text else ""
-            if not label:
-                label = "More tools"
-            button.setAccessibleName(label)
-            button.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
-            if not button.toolTip():
-                button.setToolTip(label)
-            button.installEventFilter(self)
-            self._sync_toolbar_button(button)
-        layout.addWidget(self.toolbar)
+        self.toolbar.hide()
         layout.addWidget(self.canvas, 1)
 
-    @staticmethod
-    def _sync_toolbar_button(button):
-        if button.isEnabled():
-            if button.graphicsEffect() is not None:
-                button.setGraphicsEffect(None)
-            button._opacity_effect = None
-            return
-        if not isinstance(
-            button.graphicsEffect(), QtWidgets.QGraphicsOpacityEffect
-        ):
-            effect = QtWidgets.QGraphicsOpacityEffect(button)
-            effect.setOpacity(0.35)
-            button._opacity_effect = effect
-            button.setGraphicsEffect(effect)
+        self.canvas.mpl_connect("motion_notify_event", self._handle_motion)
+        actions = getattr(self.toolbar, "_actions", {})
+        for key in ("back", "forward", "pan", "zoom"):
+            action = actions.get(key)
+            if action is not None:
+                action.changed.connect(self._handle_toolbar_state)
+                self._action_connections.append(action)
 
-    def eventFilter(self, watched, event):
-        if (
-            event.type() == QtCore.QEvent.Type.EnabledChange
-            and isinstance(watched, QtWidgets.QToolButton)
-        ):
-            self._sync_toolbar_button(watched)
-        return super().eventFilter(watched, event)
+    def _handle_motion(self, event):
+        if self._on_motion is not None:
+            self._on_motion(self, event)
+
+    def _handle_toolbar_state(self):
+        if self._on_toolbar_state is not None:
+            self._on_toolbar_state(self)
+
+    def set_focus_color(self, focus_color):
+        self.canvas.set_focus_color(focus_color)
 
     def release(self):
+        for action in self._action_connections:
+            try:
+                action.changed.disconnect(self._handle_toolbar_state)
+            except (RuntimeError, TypeError):
+                pass
+        self._action_connections.clear()
+        self._on_motion = None
+        self._on_toolbar_state = None
         # Drop canvas callbacks so queued events cannot reach widgets being deleted.
         for callbacks in list(self.canvas.callbacks.callbacks.values()):
             for callback_id in list(callbacks):
                 self.canvas.mpl_disconnect(callback_id)
+        self.canvas._draw_pending = False
         figure = self.canvas.figure
         if figure is not None:
             FigureCanvasAgg(figure)
@@ -246,6 +284,10 @@ class _PageStack(QtWidgets.QWidget):
 
 
 class _PlotTree(QtWidgets.QTreeWidget):
+    def drawBranches(self, painter, rect, index):
+        # _PlotTreeDelegate paints group chevrons directly; skip native branch chrome.
+        return
+
     def keyPressEvent(self, event):
         item = self.currentItem()
         if (
@@ -263,12 +305,215 @@ class _PlotTree(QtWidgets.QTreeWidget):
             event.type() == QtCore.QEvent.Type.MouseButtonPress
             and event.button() == QtCore.Qt.MouseButton.LeftButton
         ):
-            item = self.itemAt(event.position().toPoint())
+            item = self.itemAt(_local_point(event))
             if item is not None and item.data(0, QtCore.Qt.ItemDataRole.UserRole) is None:
                 item.setExpanded(not item.isExpanded())
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+
+class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.theme_name = "light"
+
+    def paint(self, painter, option, index):
+        t = THEMES[self.theme_name]
+        is_group = bool(index.data(_ROLE_IS_GROUP))
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+        rect = option.rect.adjusted(2, 2, -6, -2)
+        is_selected = bool(option.state & _STYLE_STATE.State_Selected)
+        is_hovered = bool(option.state & _STYLE_STATE.State_MouseOver)
+
+        if is_selected and not is_group:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(t["accent_soft"]))
+            painter.drawRoundedRect(rect, 7, 7)
+        elif is_hovered:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(t["hover_bg"]))
+            painter.drawRoundedRect(rect, 7, 7)
+
+        text = str(index.data(QtCore.Qt.ItemDataRole.DisplayRole) or "")
+
+        if is_group:
+            tree = self.parent()
+            expanded = (
+                tree.isExpanded(index)
+                if isinstance(tree, QtWidgets.QTreeView)
+                else False
+            )
+            cx = rect.left() + 10
+            cy = rect.center().y()
+            if expanded:
+                arrow = QtGui.QPolygonF(
+                    [
+                        QtCore.QPointF(cx - 3.5, cy - 2.0),
+                        QtCore.QPointF(cx + 3.5, cy - 2.0),
+                        QtCore.QPointF(cx, cy + 2.5),
+                    ]
+                )
+            else:
+                arrow = QtGui.QPolygonF(
+                    [
+                        QtCore.QPointF(cx - 2.0, cy - 3.5),
+                        QtCore.QPointF(cx + 2.5, cy),
+                        QtCore.QPointF(cx - 2.0, cy + 3.5),
+                    ]
+                )
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(t["text_muted"]))
+            painter.drawPolygon(arrow)
+
+            count = index.data(_ROLE_COUNT)
+            badge_font = None
+            badge_rect = None
+            right_pad = 8
+            if count is not None:
+                badge_font = QtGui.QFont(option.font)
+                badge_font.setPointSize(max(7, option.font.pointSize() - 1))
+                badge_font.setWeight(_FONT_WEIGHT.Medium)
+                fm = QtGui.QFontMetrics(badge_font)
+                count_text = str(count)
+                text_w = (
+                    fm.horizontalAdvance(count_text)
+                    if hasattr(fm, "horizontalAdvance")
+                    else fm.width(count_text)
+                )
+                badge_w = max(22, text_w + 12)
+                badge_rect = QtCore.QRect(
+                    rect.right() - badge_w - 4, rect.center().y() - 9, badge_w, 18
+                )
+                right_pad = badge_w + 12
+
+            font = QtGui.QFont(option.font)
+            font.setWeight(_FONT_WEIGHT.DemiBold)
+            painter.setFont(font)
+            painter.setPen(QtGui.QColor(t["text_primary"]))
+
+            text_rect = rect.adjusted(22, 0, -right_pad, 0)
+            elided = painter.fontMetrics().elidedText(
+                text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
+            )
+            painter.drawText(
+                text_rect,
+                QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
+            if badge_rect is not None:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(t["badge_bg"]))
+                painter.drawRoundedRect(badge_rect, 9, 9)
+                painter.setFont(badge_font)
+                painter.setPen(QtGui.QColor(t["badge_text"]))
+                painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, str(count))
+        else:
+            if is_selected:
+                dot_y = rect.center().y() - 3
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(t["accent"]))
+                painter.drawEllipse(rect.left() + 8, dot_y, 6, 6)
+
+            font = QtGui.QFont(option.font)
+            font.setWeight(
+                _FONT_WEIGHT.Medium if is_selected else _FONT_WEIGHT.Normal
+            )
+            painter.setFont(font)
+            painter.setPen(
+                QtGui.QColor(t["accent"] if is_selected else t["text_secondary"])
+            )
+            text_rect = rect.adjusted(20, 0, -8, 0)
+            elided = painter.fontMetrics().elidedText(
+                text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
+            )
+            painter.drawText(
+                text_rect,
+                QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        base = super().sizeHint(option, index)
+        return QtCore.QSize(base.width(), 32)
+
+
+class _SegmentedControl(QtWidgets.QFrame):
+    selectionChanged = QtCore.Signal(str)
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        self.setObjectName("SegmentedControl")
+        self.setAccessibleName("Plot names")
+        self.setAccessibleDescription(
+            "Plot naming mode. Auto uses description, then Y vs X, then title, "
+            "then Figure N. Missing fields fall back to Auto."
+        )
+        self.setToolTip(
+            "Choose how plot names are built; missing fields fall back to Auto"
+        )
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(2)
+
+        self._group = QtWidgets.QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons = []
+        self._values = {}
+        self._value_to_id = {}
+
+        for idx, (label, value) in enumerate(items):
+            btn = QtWidgets.QPushButton(label)
+            btn.setObjectName("SegmentButton")
+            btn.setCheckable(True)
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            btn.setFixedHeight(26)
+            btn.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+            btn.setAccessibleName(value)
+            help_text = _NAMING_HELP.get(value, "")
+            btn.setAccessibleDescription(help_text)
+            btn.setToolTip(help_text)
+            if idx == 0:
+                btn.setChecked(True)
+            self._group.addButton(btn, idx)
+            self._buttons.append(btn)
+            self._values[idx] = value
+            self._value_to_id[value] = idx
+            layout.addWidget(btn)
+
+        self._group.idClicked.connect(self._on_clicked)
+
+    def _on_clicked(self, idx):
+        self.selectionChanged.emit(self._values[idx])
+
+    def current_value(self):
+        checked_id = self._group.checkedId()
+        return self._values.get(checked_id, "Auto")
+
+    def set_value(self, mode):
+        idx = self._value_to_id.get(mode)
+        if idx is None:
+            return
+        btn = self._buttons[idx]
+        changed = self._group.checkedId() != idx
+        btn.setChecked(True)
+        if changed:
+            self.selectionChanged.emit(mode)
+
+    def buttons(self):
+        return list(self._buttons)
+
+    def modes(self):
+        return tuple(self._values[i] for i in range(len(self._buttons)))
 
 
 class _SidebarHandle(QtWidgets.QWidget):
@@ -288,6 +533,11 @@ class _SidebarHandle(QtWidgets.QWidget):
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName("Resize plot list")
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_colors(self, line_color, focus_color):
+        self._line_color = line_color
+        self._focus_color = focus_color
+        self.update()
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
@@ -319,14 +569,14 @@ class _SidebarHandle(QtWidgets.QWidget):
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             self.setFocus()
-            self._drag_x = event.globalPosition().x()
+            self._drag_x = _global_x(event)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if self._drag_x is not None:
-            x = event.globalPosition().x()
+            x = _global_x(event)
             self._on_drag(x - self._drag_x)
             self._drag_x = x
             event.accept()
@@ -365,73 +615,270 @@ class _Viewer(QtWidgets.QMainWindow):
     def __init__(self, figures):
         super().__init__()
         self.setWindowTitle("Plotcollector")
-        self.resize(1120, 680)
+        self.resize(1380, 820)
+        self._theme = "light"
+        self._theme_colors = {}
         self._figures = list(figures)
         self._pages = {}
+        self._current_page = None
         self._plot_items = {}
         self._groups = {}
-        self._plot_min_width = 460
-        self._apply_theme()
+        self._sidebar_visible = True
 
         central = QtWidgets.QWidget()
-        layout = QtWidgets.QHBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        central.setObjectName("AppRoot")
+        outer = QtWidgets.QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self._stack = _PageStack()
+        outer.addWidget(self._build_toolbar())
+
+        self._body = QtWidgets.QWidget()
+        body_layout = QtWidgets.QHBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        body_layout.addWidget(self._build_plot_stage(), 1)
+        body_layout.addWidget(self._build_sidebar())
+
         self._separator = _SidebarHandle(
-            self._theme_colors["border"],
-            self._theme_colors["focus"],
+            QtGui.QColor(THEMES["light"]["border"]),
+            QtGui.QColor(THEMES["light"]["accent"]),
             self._resize_sidebar,
             self._reset_sidebar,
-            central,
+            self._body,
         )
+        self._set_sidebar_width(_SIDEBAR_DEFAULT_WIDTH)
 
-        sidebar = QtWidgets.QWidget()
+        outer.addWidget(self._body, 1)
+        self.setCentralWidget(central)
+
+        self._apply_theme("light")
+        self._populate_tree()
+
+        self._tree.currentItemChanged.connect(self._select_item)
+        self._names.selectionChanged.connect(self._rename)
+
+        self.setTabOrder(self._search_input, self._names.buttons()[0])
+        self.setTabOrder(self._names.buttons()[-1], self._tree)
+        self.setTabOrder(self._tree, self._separator)
+
+        _QShortcut(QtGui.QKeySequence("Ctrl+B"), self, self._toggle_sidebar)
+        _QShortcut(QtGui.QKeySequence("Ctrl+F"), self, self._focus_search)
+        _QShortcut(QtGui.QKeySequence("Ctrl+T"), self, self._toggle_theme)
+
+        if self._figures:
+            self._tree.setCurrentItem(self._plot_items[0])
+        else:
+            self._sync_toolbar_state()
+        self._tree.setFocus()
+
+    def _build_toolbar(self):
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("TopToolbar")
+        bar.setFixedHeight(48)
+        self._toolbar = bar
+
+        layout = QtWidgets.QHBoxLayout(bar)
+        layout.setContentsMargins(14, 0, 14, 0)
+        layout.setSpacing(6)
+
+        self._btn_home = self._make_tool_btn("Home", "Reset view (Home)")
+        self._btn_back = self._make_tool_btn("Back", "Previous view")
+        self._btn_forward = self._make_tool_btn("Forward", "Next view")
+        self._btn_pan = self._make_tool_btn("Pan", "Pan / Drag axes", checkable=True)
+        self._btn_zoom = self._make_tool_btn(
+            "Zoom", "Zoom to rectangle", checkable=True
+        )
+        self._btn_subplots = self._make_tool_btn(
+            "Configure subplots", "Configure subplots"
+        )
+        self._btn_save = self._make_tool_btn("Save figure", "Export figure")
+
+        self._btn_home.clicked.connect(lambda: self._call_mpl("home"))
+        self._btn_back.clicked.connect(lambda: self._call_mpl("back"))
+        self._btn_forward.clicked.connect(lambda: self._call_mpl("forward"))
+        self._btn_pan.clicked.connect(lambda: self._call_mpl("pan"))
+        self._btn_zoom.clicked.connect(lambda: self._call_mpl("zoom"))
+        self._btn_subplots.clicked.connect(
+            lambda: self._call_mpl("configure_subplots")
+        )
+        self._btn_save.clicked.connect(lambda: self._call_mpl("save_figure"))
+
+        self._plot_toolbar_buttons = {
+            "home": self._btn_home,
+            "back": self._btn_back,
+            "forward": self._btn_forward,
+            "pan": self._btn_pan,
+            "zoom": self._btn_zoom,
+            "configure_subplots": self._btn_subplots,
+            "save_figure": self._btn_save,
+        }
+
+        for btn in (self._btn_home, self._btn_back, self._btn_forward):
+            layout.addWidget(btn)
+        layout.addWidget(self._make_vsep())
+        for btn in (self._btn_pan, self._btn_zoom):
+            layout.addWidget(btn)
+        layout.addWidget(self._make_vsep())
+        for btn in (self._btn_subplots, self._btn_save):
+            layout.addWidget(btn)
+
+        layout.addStretch(1)
+
+        self._coord_pill = QtWidgets.QFrame()
+        self._coord_pill.setObjectName("CoordPill")
+        coord_layout = QtWidgets.QHBoxLayout(self._coord_pill)
+        coord_layout.setContentsMargins(10, 4, 12, 4)
+        coord_layout.setSpacing(6)
+        self._coord_icon_lbl = QtWidgets.QLabel()
+        self._coord_icon_lbl.setFixedSize(14, 14)
+        self._coord_lbl = QtWidgets.QLabel("(x, y) = — , —")
+        self._coord_lbl.setObjectName("CoordText")
+        coord_layout.addWidget(self._coord_icon_lbl)
+        coord_layout.addWidget(self._coord_lbl)
+        layout.addWidget(self._coord_pill)
+
+        layout.addStretch(1)
+
+        self._btn_theme = self._make_tool_btn(
+            "Toggle Light / Dark theme", "Toggle Light / Dark theme (Ctrl+T)"
+        )
+        self._btn_theme.clicked.connect(self._toggle_theme)
+
+        self._btn_sidebar = self._make_tool_btn(
+            "Toggle Inspector Sidebar",
+            "Toggle Inspector Sidebar (Ctrl+B)",
+            checkable=True,
+        )
+        self._btn_sidebar.setChecked(True)
+        self._btn_sidebar.clicked.connect(self._toggle_sidebar)
+
+        layout.addWidget(self._btn_theme)
+        layout.addWidget(self._btn_sidebar)
+        return bar
+
+    def _build_plot_stage(self):
+        self._plot_stage = QtWidgets.QWidget()
+        self._plot_stage.setObjectName("PlotStage")
+        stage_layout = QtWidgets.QVBoxLayout(self._plot_stage)
+        stage_layout.setContentsMargins(12, 12, 12, 12)
+        stage_layout.setSpacing(0)
+
+        self._plot_card = QtWidgets.QFrame()
+        self._plot_card.setObjectName("PlotCard")
+        card_layout = QtWidgets.QVBoxLayout(self._plot_card)
+        card_layout.setContentsMargins(10, 10, 10, 10)
+        card_layout.setSpacing(0)
+
+        self._stack = _PageStack()
+        card_layout.addWidget(self._stack, 1)
+
+        stage_layout.addWidget(self._plot_card, 1)
+        return self._plot_stage
+
+    def _build_sidebar(self):
+        sidebar = QtWidgets.QFrame()
+        sidebar.setObjectName("Sidebar")
         self._sidebar = sidebar
         sidebar.installEventFilter(self)
-        self._set_sidebar_width(240)
+
         sidebar_layout = QtWidgets.QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(8, 8, 8, 8)
-        sidebar_layout.setSpacing(4)
+        sidebar_layout.setContentsMargins(14, 14, 14, 14)
+        sidebar_layout.setSpacing(12)
+
+        self._search_box = QtWidgets.QFrame()
+        self._search_box.setObjectName("SearchBox")
+        self._search_box.setProperty("focused", False)
+        self._search_box.setFixedHeight(34)
+        search_layout = QtWidgets.QHBoxLayout(self._search_box)
+        search_layout.setContentsMargins(10, 0, 10, 0)
+        search_layout.setSpacing(6)
+
+        self._search_icon_lbl = QtWidgets.QLabel()
+        self._search_icon_lbl.setFixedSize(14, 14)
+        self._search_input = QtWidgets.QLineEdit()
+        self._search_input.setObjectName("SearchInput")
+        self._search_input.setAccessibleName("Filter plots")
+        self._search_input.setPlaceholderText("Filter plots… (Ctrl+F)")
+        self._search_input.setClearButtonEnabled(True)
+        self._search_input.installEventFilter(self)
+        self._search_input.textChanged.connect(self._filter_tree)
+
+        search_layout.addWidget(self._search_icon_lbl)
+        search_layout.addWidget(self._search_input, 1)
+        sidebar_layout.addWidget(self._search_box)
+
         names_label = QtWidgets.QLabel("Plot names")
-        self._names = QtWidgets.QComboBox()
-        self._names.setAccessibleName("Plot names")
-        self._names.setAccessibleDescription(
-            "Plot naming mode. Auto uses description, then Y vs X, then title, "
-            "then Figure N. Missing fields fall back to Auto."
-        )
-        self._names.setToolTip(
-            "Choose how plot names are built; missing fields fall back to Auto"
-        )
-        names_label.setBuddy(self._names)
-        self._names.addItems(_NAMING_MODES)
-        for index, mode in enumerate(_NAMING_MODES):
-            self._names.setItemData(
-                index, _NAMING_HELP[mode], QtCore.Qt.ItemDataRole.ToolTipRole
-            )
+        names_label.setObjectName("SidebarLabel")
+        self._names = _SegmentedControl(_SEGMENT_ITEMS)
+        names_label.setBuddy(self._names.buttons()[0])
         sidebar_layout.addWidget(names_label)
         sidebar_layout.addWidget(self._names)
+
+        divider = QtWidgets.QFrame()
+        divider.setObjectName("SidebarDivider")
+        divider.setFixedHeight(1)
+        sidebar_layout.addWidget(divider)
+
         self._tree = _PlotTree()
+        self._tree.setObjectName("PlotTree")
         self._tree.setHeaderHidden(True)
         self._tree.setExpandsOnDoubleClick(False)
         self._tree.setRootIsDecorated(False)
         self._tree.setUniformRowHeights(True)
-        self._tree.setIndentation(8)
+        self._tree.setMouseTracking(True)
+        self._tree.setIndentation(14)
+        self._tree.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self._tree._style = QtWidgets.QStyleFactory.create("Fusion")
         self._tree.setStyle(self._tree._style)
+        self._tree_delegate = _PlotTreeDelegate(self._tree)
+        self._tree.setItemDelegate(self._tree_delegate)
         sidebar_layout.addWidget(self._tree, 1)
 
-        layout.addWidget(self._stack, 1)
-        layout.addWidget(sidebar)
-        self.setCentralWidget(central)
+        return sidebar
 
+    def _make_tool_btn(self, accessible_name, tooltip, checkable=False):
+        btn = QtWidgets.QToolButton()
+        btn.setObjectName("IconToolButton")
+        btn.setAccessibleName(accessible_name)
+        btn.setToolTip(tooltip)
+        btn.setCheckable(checkable)
+        btn.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        btn.setFixedSize(32, 32)
+        btn.setIconSize(QtCore.QSize(17, 17))
+        btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        btn.installEventFilter(self)
+        self._sync_toolbar_button(btn)
+        return btn
+
+    def _make_vsep(self):
+        sep = QtWidgets.QFrame()
+        sep.setObjectName("ToolbarDivider")
+        sep.setFixedSize(1, 20)
+        return sep
+
+    @staticmethod
+    def _sync_toolbar_button(button):
+        if button.isEnabled():
+            if button.graphicsEffect() is not None:
+                button.setGraphicsEffect(None)
+            return
+        if not isinstance(
+            button.graphicsEffect(), QtWidgets.QGraphicsOpacityEffect
+        ):
+            effect = QtWidgets.QGraphicsOpacityEffect(button)
+            effect.setOpacity(0.35)
+            button.setGraphicsEffect(effect)
+
+    def _populate_tree(self):
         for index, figure in enumerate(self._figures):
             group_name = _text(getattr(figure, "g", None))
+            label = _figure_label(figure, "Auto")
             if group_name:
                 group_item = self._groups.get(group_name)
                 if group_item is None:
-                    group_item = QtWidgets.QTreeWidgetItem(self._tree, [f"▸ {group_name}"])
+                    group_item = QtWidgets.QTreeWidgetItem(self._tree, [group_name])
                     group_item.setFlags(
                         group_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsSelectable
                     )
@@ -440,200 +887,97 @@ class _Viewer(QtWidgets.QMainWindow):
                     group_item.setFont(0, font)
                     group_item.setToolTip(0, group_name)
                     group_item.setData(0, _GROUP_NAME_ROLE, group_name)
+                    group_item.setData(0, _ROLE_IS_GROUP, True)
                     self._groups[group_name] = group_item
-                item = QtWidgets.QTreeWidgetItem(
-                    group_item, [_figure_label(figure, "Auto")]
-                )
+                item = QtWidgets.QTreeWidgetItem(group_item, [label])
             else:
-                item = QtWidgets.QTreeWidgetItem(
-                    self._tree, [_figure_label(figure, "Auto")]
-                )
+                item = QtWidgets.QTreeWidgetItem(self._tree, [label])
+            item.setData(0, _ROLE_IS_GROUP, False)
             item.setData(0, QtCore.Qt.ItemDataRole.UserRole, index)
-            item.setToolTip(0, item.text(0))
+            item.setToolTip(0, label)
             self._plot_items[index] = item
 
-        self._tree.currentItemChanged.connect(self._select_item)
-        self._tree.itemExpanded.connect(self._update_group_label)
-        self._tree.itemCollapsed.connect(self._update_group_label)
-        self._names.currentTextChanged.connect(self._rename)
-        self.setTabOrder(self._names, self._tree)
-        self.setTabOrder(self._tree, self._separator)
-        if self._figures:
-            self._tree.setCurrentItem(self._plot_items[0])
-        self._tree.setFocus()
+        for group_item in self._groups.values():
+            group_item.setData(0, _ROLE_COUNT, group_item.childCount())
 
-    def _apply_theme(self):
-        colors = _theme_colors()
-        self._theme_colors = colors
-        palette = QtGui.QPalette()
-        role = QtGui.QPalette.ColorRole
-        for palette_role, color in (
-            (role.Window, colors["base"]),
-            (role.WindowText, colors["text"]),
-            (role.Base, colors["surface"]),
-            (role.AlternateBase, colors["control"]),
-            (role.Text, colors["text"]),
-            (role.Button, colors["control"]),
-            (role.ButtonText, colors["text"]),
-            (role.BrightText, colors["focus"]),
-            (role.Highlight, colors["highlight"]),
-            (role.HighlightedText, colors["highlight_text"]),
-            (role.ToolTipBase, colors["control"]),
-            (role.ToolTipText, colors["text"]),
-            (role.PlaceholderText, colors["muted"]),
-            (role.Link, colors["focus"]),
-            (role.Mid, colors["border"]),
-            (role.Dark, colors["muted"]),
-        ):
-            palette.setColor(palette_role, color)
-        disabled = QtGui.QPalette.ColorGroup.Disabled
-        for palette_role in (role.WindowText, role.Text, role.ButtonText):
-            palette.setColor(disabled, palette_role, colors["muted"])
+    def _apply_theme(self, theme_name="light"):
+        self._theme = theme_name
+        t = THEMES[theme_name]
+        self._theme_colors = {
+            name: QtGui.QColor(value) for name, value in t.items()
+        }
+        self._tree_delegate.theme_name = theme_name
+
+        palette = build_palette(theme_name)
         self.setPalette(palette)
+        self._tree.setPalette(palette)
+        self.setStyleSheet(build_stylesheet(theme_name))
 
-        c = {name: color.name() for name, color in colors.items()}
-        self.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {c["text"]};
-                background-color: transparent;
-            }}
-            QTreeWidget {{
-                background-color: {c["surface"]};
-                color: {c["text"]};
-                border: 1px solid {c["border"]};
-                border-radius: 4px;
-                outline: 0;
-            }}
-            QTreeWidget::item {{
-                padding: 6px 2px;
-            }}
-            QTreeWidget::item:hover {{
-                background-color: {c["hover"]};
-            }}
-            QTreeWidget::item:selected {{
-                background-color: {c["highlight"]};
-                color: {c["text"]};
-            }}
-            QTreeWidget:focus {{
-                border: 1px solid {c["focus"]};
-            }}
-            QComboBox {{
-                background-color: {c["control"]};
-                color: {c["text"]};
-                border: 1px solid {c["border"]};
-                border-radius: 4px;
-                padding: 4px 8px;
-            }}
-            QComboBox:hover {{
-                background-color: {c["hover"]};
-            }}
-            QComboBox:focus {{
-                border: 1px solid {c["focus"]};
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: {c["control"]};
-                color: {c["text"]};
-                border: 1px solid {c["border"]};
-                selection-background-color: {c["highlight"]};
-                selection-color: {c["highlight_text"]};
-                outline: 0;
-            }}
-            QComboBox QAbstractItemView::item {{
-                padding: 6px 6px;
-            }}
-            QComboBox QAbstractItemView::item:selected {{
-                background-color: {c["highlight"]};
-                color: {c["highlight_text"]};
-            }}
-            QComboBox QAbstractItemView::item:hover:!selected {{
-                background-color: {c["hover"]};
-                color: {c["text"]};
-            }}
-            QToolBar {{
-                background-color: {c["base"]};
-                border: 0;
-                border-bottom: 1px solid {c["border"]};
-                spacing: 2px;
-            }}
-            QToolButton {{
-                background-color: transparent;
-                border: 1px solid transparent;
-                border-radius: 3px;
-                padding: 2px;
-            }}
-            QToolButton:hover {{
-                background-color: {c["surface"]};
-                border-color: {c["border"]};
-            }}
-            QToolButton:checked {{
-                background-color: {c["control"]};
-                border-color: {c["border"]};
-            }}
-            QToolButton:focus {{
-                background-color: {c["hover"]};
-                border-color: {c["focus"]};
-            }}
-            QScrollBar:vertical {{
-                background-color: {c["surface"]};
-                width: 12px;
-                margin: 0;
-            }}
-            QScrollBar::handle:vertical {{
-                background-color: {c["border"]};
-                min-height: 32px;
-                border-radius: 4px;
-                margin: 2px;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background-color: {c["focus"]};
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                height: 0px;
-            }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background-color: transparent;
-            }}
-            QScrollBar:horizontal {{
-                background-color: {c["surface"]};
-                height: 12px;
-                margin: 0;
-            }}
-            QScrollBar::handle:horizontal {{
-                background-color: {c["border"]};
-                min-width: 32px;
-                border-radius: 4px;
-                margin: 2px;
-            }}
-            QScrollBar::handle:horizontal:hover {{
-                background-color: {c["focus"]};
-            }}
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
-                width: 0px;
-            }}
-            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
-                background-color: transparent;
-            }}
-            """
+        icon_color = t["text_secondary"]
+        self._btn_home.setIcon(make_svg_icon("home", icon_color))
+        self._btn_back.setIcon(make_svg_icon("back", icon_color))
+        self._btn_forward.setIcon(make_svg_icon("forward", icon_color))
+        self._btn_pan.setIcon(make_svg_icon("pan", icon_color))
+        self._btn_zoom.setIcon(make_svg_icon("zoom", icon_color))
+        self._btn_subplots.setIcon(make_svg_icon("subplots", icon_color))
+        self._btn_save.setIcon(make_svg_icon("save", icon_color))
+        self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color))
+        self._btn_theme.setIcon(
+            make_svg_icon("moon" if theme_name == "light" else "sun", icon_color)
+        )
+        self._coord_icon_lbl.setPixmap(
+            make_svg_pixmap("crosshair", t["text_muted"], 14)
+        )
+        self._search_icon_lbl.setPixmap(
+            make_svg_pixmap("search", t["text_muted"], 14)
         )
 
+        self._separator.set_colors(
+            self._theme_colors["border"], self._theme_colors["accent"]
+        )
+        for page in self._pages.values():
+            page.set_focus_color(self._theme_colors["accent"])
+        self._tree.viewport().update()
+
+    def _toggle_theme(self):
+        self._apply_theme("dark" if self._theme == "light" else "light")
+
+    def _toggle_sidebar(self):
+        self._sidebar_visible = not self._sidebar_visible
+        self._sidebar.setVisible(self._sidebar_visible)
+        self._separator.setVisible(self._sidebar_visible)
+        self._btn_sidebar.setChecked(self._sidebar_visible)
+        self._set_sidebar_width(self._sidebar.width())
+
+    def _focus_search(self):
+        if not self._sidebar_visible:
+            self._toggle_sidebar()
+        self._search_input.setFocus()
+        self._search_input.selectAll()
+
     def _max_sidebar_width(self):
-        return max(180, self.width() - self._plot_min_width)
+        return max(
+            _SIDEBAR_MIN_WIDTH,
+            min(_SIDEBAR_MAX_WIDTH, self.width() - _STAGE_MIN_WIDTH),
+        )
 
     def _resize_sidebar(self, delta):
         maximum = self._max_sidebar_width()
-        width = max(180, min(self._sidebar.width() - delta, maximum))
+        width = max(_SIDEBAR_MIN_WIDTH, min(self._sidebar.width() - delta, maximum))
         self._set_sidebar_width(width)
 
     def _reset_sidebar(self):
-        self._set_sidebar_width(min(240, self._max_sidebar_width()))
+        self._set_sidebar_width(
+            min(_SIDEBAR_DEFAULT_WIDTH, self._max_sidebar_width())
+        )
 
     def _set_sidebar_width(self, width):
         self._sidebar.setFixedWidth(width)
-        self.setMinimumWidth(width + self._plot_min_width)
+        min_w = (width if self._sidebar_visible else 0) + _STAGE_MIN_WIDTH
+        self.setMinimumWidth(min_w)
         self._separator.setAccessibleDescription(
             f"Plot list width: {width} pixels. Use Left and Right arrow keys to resize. "
-            "Double-click to reset to 240 pixels."
+            f"Double-click to reset to {_SIDEBAR_DEFAULT_WIDTH} pixels."
         )
 
     def _select_item(self, current, _previous):
@@ -649,10 +993,99 @@ class _Viewer(QtWidgets.QMainWindow):
         page = self._pages.get(row)
         if page is None:
             page = _FigurePage(
-                self._figures[row], self._theme_colors["focus"], self._stack
+                self._figures[row],
+                self._theme_colors["accent"],
+                on_motion=self._on_canvas_motion,
+                on_toolbar_state=self._on_page_toolbar_state,
+                parent=self._stack,
             )
             self._pages[row] = page
+
+        self._current_page = page
+        page.set_focus_color(self._theme_colors["accent"])
         self._stack.set_current(page)
+        self._coord_lbl.setText("(x, y) = — , —")
+        self._sync_toolbar_state()
+
+    def _call_mpl(self, method_name):
+        if self._current_page is None:
+            return
+        method = getattr(self._current_page.toolbar, method_name, None)
+        if method is not None:
+            method()
+            self._sync_toolbar_state()
+
+    def _on_page_toolbar_state(self, page):
+        if page is self._current_page:
+            self._sync_toolbar_state()
+
+    def _sync_toolbar_state(self):
+        actions = (
+            getattr(self._current_page.toolbar, "_actions", {})
+            if self._current_page is not None
+            else {}
+        )
+        for key in _TOOLBAR_ACTION_KEYS:
+            btn = self._plot_toolbar_buttons[key]
+            action = actions.get(key)
+            btn.setEnabled(action is not None and action.isEnabled())
+            if btn.isCheckable():
+                blocked = btn.blockSignals(True)
+                btn.setChecked(action is not None and action.isChecked())
+                btn.blockSignals(blocked)
+            self._sync_toolbar_button(btn)
+
+    def _on_canvas_motion(self, page, event):
+        if page is not self._current_page:
+            return
+        if event.inaxes and event.xdata is not None and event.ydata is not None:
+            try:
+                text = event.inaxes.format_coord(event.xdata, event.ydata).strip()
+            except Exception:
+                text = ""
+            if text:
+                self._coord_lbl.setText(text)
+                return
+        self._coord_lbl.setText("(x, y) = — , —")
+
+    def _filter_tree(self, query):
+        q = query.strip().lower()
+        for i in range(self._tree.topLevelItemCount()):
+            top_item = self._tree.topLevelItem(i)
+            if top_item.data(0, _ROLE_IS_GROUP):
+                group_name = top_item.data(0, _GROUP_NAME_ROLE) or top_item.text(0)
+                group_matches = q in group_name.lower()
+                visible_children = 0
+                for j in range(top_item.childCount()):
+                    child = top_item.child(j)
+                    match = (
+                        not q
+                        or group_matches
+                        or self._item_matches_query(child, q)
+                    )
+                    child.setHidden(not match)
+                    if match:
+                        visible_children += 1
+                top_item.setHidden(visible_children == 0)
+                if q and visible_children > 0:
+                    top_item.setExpanded(True)
+            else:
+                match = not q or self._item_matches_query(top_item, q)
+                top_item.setHidden(not match)
+
+    def _item_matches_query(self, item, q):
+        index = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        parts = [item.text(0)]
+        if index is not None and 0 <= index < len(self._figures):
+            figure = self._figures[index]
+            parts.extend(
+                (
+                    _figure_title(figure),
+                    _description(figure),
+                    _axis_label(figure),
+                )
+            )
+        return q in " ".join(parts).lower()
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "_sidebar", None) and event.type() in (
@@ -661,11 +1094,25 @@ class _Viewer(QtWidgets.QMainWindow):
             QtCore.QEvent.Type.Show,
         ):
             self._position_separator()
+        elif watched is getattr(self, "_search_input", None) and event.type() in (
+            QtCore.QEvent.Type.FocusIn,
+            QtCore.QEvent.Type.FocusOut,
+        ):
+            focused = event.type() == QtCore.QEvent.Type.FocusIn
+            self._search_box.setProperty("focused", focused)
+            self._search_box.style().unpolish(self._search_box)
+            self._search_box.style().polish(self._search_box)
+            self._search_box.update()
+        elif (
+            event.type() == QtCore.QEvent.Type.EnabledChange
+            and isinstance(watched, QtWidgets.QToolButton)
+        ):
+            self._sync_toolbar_button(watched)
         return super().eventFilter(watched, event)
 
     def _position_separator(self):
-        central = self.centralWidget()
-        if central is None:
+        if not self._sidebar_visible:
+            self._separator.hide()
             return
         self._separator.setGeometry(
             self._sidebar.x() - self._separator.width(),
@@ -673,13 +1120,8 @@ class _Viewer(QtWidgets.QMainWindow):
             self._separator.width(),
             self._sidebar.height(),
         )
+        self._separator.show()
         self._separator.raise_()
-
-    def _update_group_label(self, item):
-        name = item.data(0, _GROUP_NAME_ROLE)
-        if name is not None:
-            arrow = "▾" if item.isExpanded() else "▸"
-            item.setText(0, f"{arrow} {name}")
 
     def _rename(self, mode):
         for index, item in self._plot_items.items():
@@ -688,6 +1130,7 @@ class _Viewer(QtWidgets.QMainWindow):
             item.setToolTip(0, label)
 
     def _release(self):
+        self._current_page = None
         self._stack.set_current(None)
         for page in self._pages.values():
             page.release()
@@ -708,8 +1151,16 @@ def view():
     if not figures:
         return
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
-    loop = QtCore.QEventLoop()
     viewer = _Viewer(figures)
-    viewer.closed.connect(loop.quit)
-    viewer.show()
-    loop.exec()
+    # QApplication.quit() only ends the application loop, not a private loop.
+    if QtCore.QThread.currentThread().loopLevel() == 0:
+        viewer.closed.connect(app.exit)
+        viewer.show()
+        app.exec()
+        if viewer.isVisible():
+            viewer.close()
+    else:
+        loop = QtCore.QEventLoop()
+        viewer.closed.connect(loop.quit)
+        viewer.show()
+        loop.exec()

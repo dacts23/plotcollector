@@ -1,7 +1,9 @@
 import gc
+import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import warnings
 import weakref
 
@@ -18,6 +20,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 
 from plotcollector import plotcollector as pc
+from plotcollector.theme import THEMES
 
 
 @pytest.fixture(scope="session")
@@ -89,6 +92,7 @@ import gc
 import matplotlib.pyplot as plt
 from PySide6 import QtCore, QtWidgets
 from plotcollector import plotcollector as pc
+from plotcollector.theme import THEMES
 
 for _ in range(2):
     plt.figure().add_subplot().plot([0, 1], [0, 1])
@@ -134,6 +138,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backend_bases import MouseEvent
 from PySide6 import QtWidgets
 from plotcollector import plotcollector as pc
+from plotcollector.theme import THEMES
 
 figure = plt.figure()
 figure.add_subplot().plot([0, 1], [0, 1])
@@ -178,6 +183,17 @@ def test_take_figures_removes_them_from_pyplot_without_clearing_content():
     assert plt.get_fignums() == []
     assert figure.axes[0].get_title() == "Demo"
     assert len(figure.axes[0].lines) == 1
+
+
+def test_take_figures_accepts_non_qt_pyplot_windows():
+    figure = make_figure("From another backend")
+    figure.canvas.manager.window = object()
+
+    taken = pc._take_figures()
+
+    assert taken == [figure]
+    assert figure.axes[0].get_title() == "From another backend"
+    assert plt.get_fignums() == []
 
 
 def test_switching_back_reuses_the_same_page(qapp):
@@ -231,7 +247,7 @@ def test_plot_list_is_on_the_right(qapp):
     plot_x = viewer._stack.mapTo(viewer, QtCore.QPoint(0, 0)).x()
 
     assert list_x > plot_x
-    assert viewer._tree.indentation() == 8
+    assert viewer._tree.indentation() == 14
     assert viewer._separator.line_width == 1
 
 
@@ -240,13 +256,17 @@ def test_dropdown_and_tree_show_a_visible_focus_indicator(qapp):
     viewer.show()
     qapp.processEvents()
 
-    for widget in (viewer._names, viewer._tree):
+    for focus_target, grab_target in (
+        (viewer._names.buttons()[0], viewer._names.buttons()[0]),
+        (viewer._search_input, viewer._search_box),
+        (viewer._tree, viewer._tree),
+    ):
         viewer.setFocus()
         qapp.processEvents()
-        unfocused = widget.grab().toImage()
-        widget.setFocus()
+        unfocused = grab_target.grab().toImage()
+        focus_target.setFocus()
         qapp.processEvents()
-        focused = widget.grab().toImage()
+        focused = grab_target.grab().toImage()
         assert focused != unfocused
 
 
@@ -254,23 +274,46 @@ def test_disabled_toolbar_buttons_are_visually_dimmed(qapp):
     viewer = pc._Viewer(make_collected_figures("First"))
     viewer.show()
     qapp.processEvents()
-    page = viewer._pages[0]
-    buttons = {
-        button.defaultAction().text(): button
-        for button in page.toolbar.findChildren(QtWidgets.QToolButton)
-        if button.defaultAction() is not None
-    }
-    back = buttons["Back"]
-    pan = buttons["Pan"]
+    back = viewer._btn_back
+    pan = viewer._btn_pan
 
     assert not back.isEnabled()
     assert isinstance(back.graphicsEffect(), QtWidgets.QGraphicsOpacityEffect)
     assert back.graphicsEffect().opacity() < 1
     assert pan.graphicsEffect() is None
 
-    back.defaultAction().setEnabled(True)
+    back.setEnabled(True)
     qapp.processEvents()
     assert back.graphicsEffect() is None
+
+
+def test_toolbar_save_writes_the_displayed_figure(qapp, monkeypatch):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    temp = tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(__file__), suffix=".png", delete=False
+    )
+    target = temp.name
+    temp.close()
+    os.remove(target)
+    try:
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getSaveFileName",
+            lambda *args, **kwargs: (target, "PNG (*.png)"),
+        )
+
+        viewer._btn_save.click()
+        qapp.processEvents()
+        with open(target, "rb") as saved:
+            signature = saved.read(8)
+    finally:
+        viewer.close()
+        if os.path.exists(target):
+            os.remove(target)
+
+    assert signature == b"\x89PNG\r\n\x1a\n"
 
 
 def test_plot_canvas_shows_a_visible_focus_indicator(qapp):
@@ -295,7 +338,7 @@ def test_plot_toolbar_and_canvas_are_keyboard_accessible(qapp):
 
     assert page.canvas.focusPolicy() != QtCore.Qt.FocusPolicy.NoFocus
     assert page.canvas.accessibleName()
-    buttons = page.toolbar.findChildren(QtWidgets.QToolButton)
+    buttons = viewer._toolbar.findChildren(QtWidgets.QToolButton)
     assert buttons
     for button in buttons:
         assert button.focusPolicy() != QtCore.Qt.FocusPolicy.NoFocus
@@ -303,14 +346,22 @@ def test_plot_toolbar_and_canvas_are_keyboard_accessible(qapp):
 
 
 def test_fixed_theme_has_readable_text_and_control_contrast():
-    colors = pc._theme_colors()
-    for surface in ("base", "surface", "control", "hover", "highlight"):
-        ratio = _contrast_ratio(colors["text"], colors[surface])
-        assert ratio >= 4.5, (surface, round(ratio, 2))
-    for token in ("border", "focus"):
-        for surface in ("base", "surface", "control", "hover"):
-            ratio = _contrast_ratio(colors[token], colors[surface])
-            assert ratio >= 3.0, (token, surface, round(ratio, 2))
+    for theme_name, tokens in THEMES.items():
+        text_primary = QtGui.QColor(tokens["text_primary"])
+        for surface in (
+            "app_bg",
+            "toolbar_bg",
+            "card_bg",
+            "sidebar_bg",
+            "surface_subtle",
+            "hover_bg",
+        ):
+            ratio = _contrast_ratio(text_primary, QtGui.QColor(tokens[surface]))
+            assert ratio >= 4.5, (theme_name, surface, round(ratio, 2))
+        accent_ratio = _contrast_ratio(
+            QtGui.QColor(tokens["accent"]), QtGui.QColor(tokens["accent_soft"])
+        )
+        assert accent_ratio >= 4.5, (theme_name, "accent_soft", round(accent_ratio, 2))
 
 
 def test_list_rows_and_resize_handle_meet_minimum_target_sizes(qapp):
@@ -348,7 +399,7 @@ def test_sidebar_resize_keeps_the_plot_area_usable(qapp):
     qapp.processEvents()
     viewer.resize(300, 480)
     qapp.processEvents()
-    assert viewer.width() == 180 + 460
+    assert viewer.width() == pc._SIDEBAR_MIN_WIDTH + pc._STAGE_MIN_WIDTH
     assert viewer._stack.width() >= 460
 
 
@@ -386,7 +437,7 @@ def test_naming_dropdown_has_an_accessible_label(qapp):
         if label.text() == "Plot names"
     )
 
-    assert label.buddy() is viewer._names
+    assert label.buddy() is viewer._names.buttons()[0]
     assert viewer._names.accessibleName() == "Plot names"
 
 
@@ -398,7 +449,7 @@ def test_plot_items_show_and_update_full_name_tooltips(qapp):
 
     assert item.toolTip(0) == "Initial name"
 
-    viewer._names.setCurrentText("Title")
+    viewer._names.set_value("Title")
     qapp.processEvents()
     assert item.toolTip(0) == long_title
     assert item.text(0) == long_title
@@ -414,16 +465,16 @@ def test_scrollbar_uses_the_app_theme_colors(qapp):
     viewer.show()
     qapp.processEvents()
     tree = viewer._tree
-    border = viewer._theme_colors["border"].name()
+    handle_color = viewer._theme_colors["border_strong"].name()
 
     assert tree.verticalScrollBar().isVisible()
     image = tree.grab().toImage()
     colors = {
         image.pixelColor(x, y).name()
         for y in range(10, tree.height() - 10)
-        for x in range(tree.width() - 11, tree.width() - 3)
+        for x in range(tree.width() - 12, tree.width() - 1)
     }
-    assert border in colors
+    assert handle_color in colors
 
 
 def test_groups_can_be_toggled_with_the_keyboard(qapp):
@@ -511,10 +562,7 @@ def test_group_headers_have_full_name_tooltips(qapp):
 def test_naming_dropdown_explains_modes_and_fallbacks(qapp):
     viewer = pc._Viewer(make_collected_figures("First"))
     names = viewer._names
-    tips = [
-        names.itemData(index, QtCore.Qt.ItemDataRole.ToolTipRole)
-        for index in range(names.count())
-    ]
+    tips = [button.toolTip() for button in names.buttons()]
 
     assert names.toolTip()
     assert names.accessibleDescription()
@@ -530,7 +578,7 @@ def test_double_clicking_separator_resets_sidebar_width(qapp):
     qapp.processEvents()
     viewer._resize_sidebar(-80)
     qapp.processEvents()
-    assert viewer._sidebar.width() == 320
+    assert viewer._sidebar.width() == 380
     handle = viewer._separator
 
     QtTest.QTest.mouseDClick(
@@ -538,7 +586,7 @@ def test_double_clicking_separator_resets_sidebar_width(qapp):
     )
     qapp.processEvents()
 
-    assert viewer._sidebar.width() == 240
+    assert viewer._sidebar.width() == 300
     assert "Double-click" in handle.accessibleDescription()
 
 
@@ -561,7 +609,7 @@ def test_sidebar_handle_emphasizes_on_hover(qapp):
     assert handle.grab().toImage() == normal
 
 
-def test_tree_selection_is_a_plain_full_width_bar_and_hover_is_styled(qapp):
+def test_tree_delegate_renders_selected_pill_dot_and_group_badge(qapp):
     figures = collect_figures(
         {"title": "First", "group": "Group"},
         {"title": "Second", "group": "Group"},
@@ -574,13 +622,24 @@ def test_tree_selection_is_a_plain_full_width_bar_and_hover_is_styled(qapp):
     qapp.processEvents()
     selected_rect = tree.visualItemRect(viewer._plot_items[0])
     selected_image = tree.viewport().grab().toImage()
-    highlight = viewer._theme_colors["highlight"].name()
-    hover = viewer._theme_colors["hover"].name()
+    accent_soft = viewer._theme_colors["accent_soft"].name()
+    accent = viewer._theme_colors["accent"].name()
+    badge_bg = viewer._theme_colors["badge_bg"].name()
     y = selected_rect.center().y()
-    for x in (2, selected_rect.left() + 2, tree.viewport().width() - 3):
-        assert selected_image.pixelColor(x, y).name() == highlight
-    assert "QTreeWidget::item:hover" in viewer.styleSheet()
-    assert f"background-color: {hover};" in viewer.styleSheet()
+    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == accent_soft
+    dot_colors = {
+        selected_image.pixelColor(x, y).name()
+        for x in range(selected_rect.left() + 8, selected_rect.left() + 20)
+    }
+    assert accent in dot_colors
+
+    group_rect = tree.visualItemRect(tree.topLevelItem(0))
+    gy = group_rect.center().y()
+    group_colors = {
+        selected_image.pixelColor(x, gy).name()
+        for x in range(group_rect.right() - 36, group_rect.right() - 6)
+    }
+    assert badge_bg in group_colors
 
 
 def test_separator_hairline_sits_at_the_plot_edge(qapp):
@@ -592,7 +651,7 @@ def test_separator_hairline_sits_at_the_plot_edge(qapp):
     border = viewer._theme_colors["border"].name()
 
     assert handle.geometry().right() + 1 == viewer._sidebar.x()
-    assert viewer._tree.x() == 8
+    assert viewer._tree.x() == 14
     assert image.pixelColor(handle.width() - 1, image.height() // 2).name() == border
 
 
@@ -635,24 +694,23 @@ def test_figures_with_group_are_grouped_as_collapsible_items(qapp):
     alpha = tree.topLevelItem(0)
     beta = tree.topLevelItem(1)
     loose = tree.topLevelItem(2)
-    assert alpha.text(0).endswith("Alpha")
-    assert alpha.text(0)[0] in ("▸", "▾")
+    assert alpha.text(0) == "Alpha"
+    assert alpha.data(0, pc._ROLE_COUNT) == 2
     assert [alpha.child(index).text(0) for index in range(alpha.childCount())] == [
         "A1",
         "A2",
     ]
     assert not alpha.flags() & QtCore.Qt.ItemFlag.ItemIsSelectable
-    assert beta.text(0).endswith("Beta")
+    assert beta.text(0) == "Beta"
+    assert beta.data(0, pc._ROLE_COUNT) == 1
     assert beta.childCount() == 1
     assert loose.text(0) == "Loose"
     assert viewer._plot_items[3] is loose
 
     alpha.setExpanded(False)
     assert alpha.isExpanded() is False
-    assert alpha.text(0).startswith("▸")
     alpha.setExpanded(True)
     assert alpha.isExpanded() is True
-    assert alpha.text(0).startswith("▾")
 
 
 def test_auto_names_follow_description_axis_labels_title_fallback(qapp):
@@ -673,13 +731,8 @@ def test_auto_names_follow_description_axis_labels_title_fallback(qapp):
     labels = [viewer._plot_items[index].text(0) for index in range(4)]
 
     assert labels == ["Revenue", "Sales vs Month", "T3", f"Figure {figures[3].number}"]
-    assert [viewer._names.itemText(index) for index in range(viewer._names.count())] == [
-        "Auto",
-        "Description",
-        "Y vs X",
-        "Title",
-    ]
-    assert viewer._names.currentText() == "Auto"
+    assert viewer._names.modes() == ("Auto", "Description", "Y vs X", "Title")
+    assert viewer._names.current_value() == "Auto"
 
 
 def test_name_dropdown_changes_labels_without_rebuilding_pages_or_groups(qapp):
@@ -703,7 +756,7 @@ def test_name_dropdown_changes_labels_without_rebuilding_pages_or_groups(qapp):
     group = viewer._tree.topLevelItem(0)
     group.setExpanded(False)
 
-    viewer._names.setCurrentText("Title")
+    viewer._names.set_value("Title")
     qapp.processEvents()
     assert [viewer._plot_items[index].text(0) for index in range(3)] == [
         "T1",
@@ -711,7 +764,7 @@ def test_name_dropdown_changes_labels_without_rebuilding_pages_or_groups(qapp):
         "T3",
     ]
 
-    viewer._names.setCurrentText("Y vs X")
+    viewer._names.set_value("Y vs X")
     qapp.processEvents()
     assert [viewer._plot_items[index].text(0) for index in range(3)] == [
         "Y1 vs X1",
@@ -719,7 +772,7 @@ def test_name_dropdown_changes_labels_without_rebuilding_pages_or_groups(qapp):
         "T3",
     ]
 
-    viewer._names.setCurrentText("Description")
+    viewer._names.set_value("Description")
     qapp.processEvents()
     assert [viewer._plot_items[index].text(0) for index in range(3)] == [
         "D1",
@@ -727,7 +780,7 @@ def test_name_dropdown_changes_labels_without_rebuilding_pages_or_groups(qapp):
         "T3",
     ]
 
-    viewer._names.setCurrentText("Auto")
+    viewer._names.set_value("Auto")
     qapp.processEvents()
     assert viewer._pages[1] is page
     assert viewer._tree.topLevelItem(0) is group
@@ -759,7 +812,7 @@ def test_toolbar_has_a_hairline_separator_above_the_figure(qapp):
     viewer = pc._Viewer(make_collected_figures("First"))
     viewer.show()
     qapp.processEvents()
-    toolbar = viewer._pages[0].toolbar
+    toolbar = viewer._toolbar
     border = viewer._theme_colors["border"].name()
     image = toolbar.grab().toImage()
     bottom_row = {
@@ -767,6 +820,234 @@ def test_toolbar_has_a_hairline_separator_above_the_figure(qapp):
         for x in range(10, image.width() - 10)
     }
     assert border in bottom_row
+
+
+def test_top_toolbar_pan_zoom_and_page_state_sync(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+
+    viewer._btn_pan.click()
+    qapp.processEvents()
+    assert viewer._btn_pan.isChecked() is True
+    assert viewer._btn_zoom.isChecked() is False
+    assert viewer._pages[0].toolbar._actions["pan"].isChecked() is True
+
+    viewer._btn_zoom.click()
+    qapp.processEvents()
+    assert viewer._btn_pan.isChecked() is False
+    assert viewer._btn_zoom.isChecked() is True
+    assert viewer._pages[0].toolbar._actions["zoom"].isChecked() is True
+
+    select(viewer, 1)
+    qapp.processEvents()
+    assert viewer._btn_pan.isChecked() is False
+    assert viewer._btn_zoom.isChecked() is False
+
+    select(viewer, 0)
+    qapp.processEvents()
+    assert viewer._btn_zoom.isChecked() is True
+
+    ax = viewer._pages[0].canvas.figure.axes[0]
+    original_xlim = ax.get_xlim()
+    tb = viewer._pages[0].toolbar
+    tb.push_current()
+    ax.set_xlim(0.2, 0.8)
+    tb.push_current()
+    qapp.processEvents()
+    assert viewer._btn_back.isEnabled() is True
+    assert viewer._btn_forward.isEnabled() is False
+
+    viewer._btn_back.click()
+    qapp.processEvents()
+    assert viewer._btn_forward.isEnabled() is True
+    assert ax.get_xlim() == pytest.approx(original_xlim)
+
+    viewer._btn_forward.click()
+    qapp.processEvents()
+    assert ax.get_xlim() == pytest.approx((0.2, 0.8))
+
+    viewer._btn_home.click()
+    qapp.processEvents()
+    assert ax.get_xlim() == pytest.approx(original_xlim)
+
+
+def test_live_coordinate_readout_tracks_active_canvas(qapp):
+    from matplotlib.backend_bases import MouseEvent
+
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+    page0 = viewer._pages[0]
+    ax0 = page0.canvas.figure.axes[0]
+    inside = MouseEvent("motion_notify_event", page0.canvas, 100, 100)
+    inside.inaxes = ax0
+    inside.xdata = 0.67
+    inside.ydata = 0.000497
+    page0.canvas.callbacks.process("motion_notify_event", inside)
+    expected = ax0.format_coord(inside.xdata, inside.ydata).strip()
+    assert viewer._coord_lbl.text() == expected
+    assert "0.0005" in viewer._coord_lbl.text()
+
+    outside = MouseEvent("motion_notify_event", page0.canvas, 0, 0)
+    outside.inaxes = None
+    page0.canvas.callbacks.process("motion_notify_event", outside)
+    assert viewer._coord_lbl.text() == "(x, y) = — , —"
+
+    page0.canvas.callbacks.process("motion_notify_event", inside)
+    select(viewer, 1)
+    qapp.processEvents()
+    assert viewer._coord_lbl.text() == "(x, y) = — , —"
+
+    page0.canvas.callbacks.process("motion_notify_event", inside)
+    assert viewer._coord_lbl.text() == "(x, y) = — , —"
+
+
+def test_live_search_filters_groups_and_loose_items(qapp):
+    figures = collect_figures(
+        {"title": "Alpha One", "description": "lookup", "group": "Group A"},
+        {"title": "Alpha Two", "xlabel": "time", "ylabel": "err", "group": "Group A"},
+        {"title": "Beta Plot", "group": "Group B"},
+        {"title": "Loose Signal"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    group_a = viewer._tree.topLevelItem(0)
+    group_b = viewer._tree.topLevelItem(1)
+    loose = viewer._tree.topLevelItem(2)
+    group_b.setExpanded(False)
+
+    viewer._search_input.setText("beta")
+    qapp.processEvents()
+    assert group_a.isHidden() is True
+    assert group_b.isHidden() is False
+    assert group_b.isExpanded() is True
+    assert loose.isHidden() is True
+
+    viewer._search_input.setText("err vs time")
+    qapp.processEvents()
+    assert group_a.isHidden() is False
+    assert group_a.child(0).isHidden() is True
+    assert group_a.child(1).isHidden() is False
+    assert group_b.isHidden() is True
+
+    viewer._search_input.setText("group b")
+    qapp.processEvents()
+    assert group_a.isHidden() is True
+    assert group_b.isHidden() is False
+    assert group_b.child(0).isHidden() is False
+
+    viewer._search_input.clear()
+    qapp.processEvents()
+    assert group_a.isHidden() is False
+    assert group_b.isHidden() is False
+    assert loose.isHidden() is False
+
+
+def test_theme_toggle_updates_chrome_without_modifying_figures(qapp):
+    fig1 = make_figure("First")
+    ax1 = fig1.axes[0]
+    ax1.legend(["Series A"])
+    fig1.suptitle("Keep me untouched")
+    fig2 = make_figure("Second")
+    before = {
+        "fig_fc": fig1.patch.get_facecolor(),
+        "ax_fc": ax1.get_facecolor(),
+        "top_vis": ax1.spines["top"].get_visible(),
+        "right_vis": ax1.spines["right"].get_visible(),
+        "left_ec": ax1.spines["left"].get_edgecolor(),
+        "legend_fc": ax1.get_legend().get_frame().get_facecolor(),
+        "suptitle_vis": fig1._suptitle.get_visible(),
+    }
+    fig2_fc = fig2.patch.get_facecolor()
+
+    viewer = pc._Viewer(pc._take_figures())
+    viewer.show()
+    qapp.processEvents()
+
+    assert viewer._theme == "light"
+    assert viewer._tree_delegate.theme_name == "light"
+    light_bg = viewer._theme_colors["app_bg"].name()
+
+    viewer._toggle_theme()
+    qapp.processEvents()
+    assert viewer._theme == "dark"
+    assert viewer._tree_delegate.theme_name == "dark"
+    assert viewer._theme_colors["app_bg"].name() != light_bg
+
+    select(viewer, 1)
+    qapp.processEvents()
+    viewer._btn_theme.click()
+    qapp.processEvents()
+    assert viewer._theme == "light"
+    assert viewer._theme_colors["app_bg"].name() == light_bg
+
+    assert fig1.patch.get_facecolor() == before["fig_fc"]
+    assert ax1.get_facecolor() == before["ax_fc"]
+    assert ax1.spines["top"].get_visible() == before["top_vis"]
+    assert ax1.spines["right"].get_visible() == before["right_vis"]
+    assert ax1.spines["left"].get_edgecolor() == before["left_ec"]
+    assert ax1.get_legend().get_frame().get_facecolor() == before["legend_fc"]
+    assert fig1._suptitle.get_visible() == before["suptitle_vis"]
+    assert fig2.patch.get_facecolor() == fig2_fc
+
+
+def test_sidebar_toggle_and_focus_search_shortcuts(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+
+    shortcuts = {
+        shortcut.key().toString(): shortcut
+        for shortcut in viewer.findChildren(QtGui.QShortcut)
+    }
+    assert {"Ctrl+B", "Ctrl+F", "Ctrl+T"}.issubset(shortcuts)
+
+    assert viewer._sidebar.isVisible() is True
+    assert viewer._separator.isVisible() is True
+
+    shortcuts["Ctrl+B"].activated.emit()
+    qapp.processEvents()
+    assert viewer._sidebar.isVisible() is False
+    assert viewer._separator.isVisible() is False
+    assert viewer._btn_sidebar.isChecked() is False
+
+    shortcuts["Ctrl+F"].activated.emit()
+    qapp.processEvents()
+    assert viewer._sidebar.isVisible() is True
+    assert viewer._separator.isVisible() is True
+    assert viewer._btn_sidebar.isChecked() is True
+    assert viewer._search_input.hasFocus() is True
+
+    assert viewer._theme == "light"
+    shortcuts["Ctrl+T"].activated.emit()
+    qapp.processEvents()
+    assert viewer._theme == "dark"
+
+
+def test_inline_label_icons_keep_hidpi_dpr(qapp):
+    from plotcollector.theme import make_svg_pixmap
+
+    pm = make_svg_pixmap("crosshair", "#64748B", 14)
+    assert pm.size() == QtCore.QSize(28, 28)
+    assert pm.devicePixelRatio() == 2
+    search_pm = make_svg_pixmap("search", "#64748B", 14)
+    assert search_pm.size() == QtCore.QSize(28, 28)
+    assert search_pm.devicePixelRatio() == 2
+
+
+def test_closing_with_pending_draw_clears_draw_pending_without_error(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw_idle()
+    assert canvas._draw_pending is True
+
+    viewer.close()
+    assert canvas._draw_pending is False
+    qapp.processEvents()
 
 
 def test_closing_releases_visited_pages_and_figures(qapp):
@@ -845,3 +1126,147 @@ def test_view_runs_until_the_window_closes_and_returns(qapp):
 
     assert plt.get_fignums() == []
     assert figure.axes[0].get_title() == "Shown"
+
+
+def test_view_returns_when_application_quits():
+    script = """
+import matplotlib.pyplot as plt
+from PySide6 import QtCore, QtWidgets
+from plotcollector import plotcollector as pc
+from plotcollector.theme import THEMES
+
+plt.figure().add_subplot()
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+watchdog_fired = []
+
+def close_viewer():
+    watchdog_fired.append(True)
+    for widget in app.topLevelWidgets():
+        if isinstance(widget, pc._Viewer):
+            widget.close()
+
+QtCore.QTimer.singleShot(50, app.quit)
+QtCore.QTimer.singleShot(400, close_viewer)
+pc.view()
+print("watchdog", bool(watchdog_fired))
+"""
+    env = os.environ.copy()
+    env["QT_API"] = "pyside6"
+    env["MPLBACKEND"] = "QtAgg"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "watchdog False" in result.stdout
+
+
+def test_view_runs_inside_an_existing_qt_event_loop(qapp):
+    result = {}
+    timed_out = []
+    outer = QtCore.QEventLoop()
+
+    def close_viewer():
+        for widget in qapp.topLevelWidgets():
+            if isinstance(widget, pc._Viewer):
+                widget.close()
+
+    def run_viewer():
+        make_figure("Nested")
+        QtCore.QTimer.singleShot(20, close_viewer)
+        pc.view()
+        result["returned"] = True
+        outer.quit()
+
+    def fail_timeout():
+        timed_out.append(True)
+        close_viewer()
+        outer.quit()
+
+    timeout = QtCore.QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(fail_timeout)
+    QtCore.QTimer.singleShot(0, run_viewer)
+    timeout.start(1000)
+    outer.exec()
+    timeout.stop()
+
+    assert timed_out == []
+    assert result == {"returned": True}
+    assert not any(
+        isinstance(widget, pc._Viewer) and widget.isVisible()
+        for widget in qapp.topLevelWidgets()
+    )
+    assert plt.get_fignums() == []
+
+
+def test_viewer_reuses_matplotlib_selected_qt_binding():
+    if importlib.util.find_spec("PyQt5") is None:
+        pytest.skip("PyQt5 is not installed")
+    script = """
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots()
+axes.plot([0, 1], [0, 1])
+fig.d = "From PyQt5"
+fig.g = "Group"
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
+from plotcollector import plotcollector as pc
+from plotcollector.theme import THEMES
+
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+viewer = pc._Viewer(pc._take_figures())
+viewer.show()
+app.processEvents()
+tree = viewer._tree
+group = tree.topLevelItem(0)
+initial = group.isExpanded()
+QtTest.QTest.mouseClick(
+    tree.viewport(), QtCore.Qt.LeftButton,
+    pos=tree.visualItemRect(group).center(),
+)
+app.processEvents()
+assert group.isExpanded() is not initial
+handle = viewer._separator
+before = viewer._sidebar.width()
+start = handle.rect().center()
+end = start - QtCore.QPoint(40, 0)
+for event_type, point, button, buttons in (
+    (QtCore.QEvent.MouseButtonPress, start, QtCore.Qt.LeftButton, QtCore.Qt.LeftButton),
+    (QtCore.QEvent.MouseMove, end, QtCore.Qt.NoButton, QtCore.Qt.LeftButton),
+    (QtCore.QEvent.MouseButtonRelease, end, QtCore.Qt.LeftButton, QtCore.Qt.NoButton),
+):
+    event = QtGui.QMouseEvent(
+        event_type,
+        QtCore.QPointF(point),
+        QtCore.QPointF(handle.mapToGlobal(point)),
+        button,
+        buttons,
+        QtCore.Qt.NoModifier,
+    )
+    QtWidgets.QApplication.sendEvent(handle, event)
+app.processEvents()
+assert viewer._sidebar.width() == before + 40, viewer._sidebar.width()
+viewer.close()
+app.processEvents()
+print("OK")
+"""
+    env = os.environ.copy()
+    env["QT_API"] = "pyqt5"
+    env["MPLBACKEND"] = "QtAgg"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "OK" in result.stdout
