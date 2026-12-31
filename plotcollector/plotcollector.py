@@ -170,19 +170,14 @@ def _figure_label(figure, mode):
 
 
 class _FigureCanvas(FigureCanvasQTAgg):
-    def __init__(self, figure, focus_color):
+    def __init__(self, figure):
         super().__init__(figure)
-        self._focus_color = focus_color
         self._committed_key = None
         self._resize_snapshot = None
         self._resize_held = False
         self._resize_timer = QtCore.QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._commit_resize)
-
-    def set_focus_color(self, color):
-        self._focus_color = color
-        self.update()
 
     def _capture_snapshot(self):
         if self._resize_snapshot is not None or not hasattr(self, "renderer"):
@@ -286,14 +281,6 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_held = False
         self._draw_pending = False
 
-    def focusInEvent(self, event):
-        super().focusInEvent(event)
-        self.update()
-
-    def focusOutEvent(self, event):
-        super().focusOutEvent(event)
-        self.update()
-
     def paintEvent(self, event):
         if self._resize_snapshot is not None:
             painter = QtGui.QPainter(self)
@@ -321,18 +308,12 @@ class _FigureCanvas(FigureCanvasQTAgg):
                     self._draw_rect_callback(painter)
                 finally:
                     painter.end()
-        if self.hasFocus():
-            painter = QtGui.QPainter(self)
-            painter.setPen(QtGui.QPen(self._focus_color, 1))
-            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
 
 class _FigurePage(QtWidgets.QWidget):
     def __init__(
         self,
         figure,
-        focus_color,
         on_motion=None,
         on_toolbar_state=None,
         parent=None,
@@ -344,7 +325,7 @@ class _FigurePage(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.canvas = _FigureCanvas(figure, focus_color)
+        self.canvas = _FigureCanvas(figure)
         self.canvas.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.canvas.setAccessibleName("Plot canvas")
         self.canvas.setSizePolicy(
@@ -370,9 +351,6 @@ class _FigurePage(QtWidgets.QWidget):
     def _handle_toolbar_state(self):
         if self._on_toolbar_state is not None:
             self._on_toolbar_state(self)
-
-    def set_focus_color(self, focus_color):
-        self.canvas.set_focus_color(focus_color)
 
     def release(self):
         for action in self._action_connections:
@@ -522,12 +500,12 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
         is_hovered = bool(option.state & _STYLE_STATE.State_MouseOver)
 
         if is_selected and not is_group:
-            painter.setPen(QtGui.QPen(QtGui.QColor(t["border"]), 1))
-            painter.setBrush(QtGui.QColor(t["card_bg"]))
+            painter.setPen(QtGui.QPen(QtGui.QColor(t["plot_selected_border"]), 1))
+            painter.setBrush(QtGui.QColor(t["plot_selected_bg"]))
             painter.drawRoundedRect(rect, 7, 7)
         elif is_hovered:
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(t["hover_bg"]))
+            painter.setBrush(QtGui.QColor(t["plot_hover_bg"]))
             painter.drawRoundedRect(rect, 7, 7)
 
         text = str(index.data(QtCore.Qt.ItemDataRole.DisplayRole) or "")
@@ -607,12 +585,18 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
         else:
             font = QtGui.QFont(option.font)
             font.setWeight(
-                _FONT_WEIGHT.DemiBold if is_selected else _FONT_WEIGHT.Normal
+                _FONT_WEIGHT.DemiBold
+                if is_selected
+                else _FONT_WEIGHT.Medium
+                if is_hovered
+                else _FONT_WEIGHT.Normal
             )
             painter.setFont(font)
             painter.setPen(
                 QtGui.QColor(
-                    t["text_primary"] if is_selected else t["text_secondary"]
+                    t["text_primary"]
+                    if is_selected or is_hovered
+                    else t["text_secondary"]
                 )
             )
             text_rect = rect.adjusted(10, 0, -8, 0)
@@ -863,7 +847,7 @@ class _Viewer(QtWidgets.QMainWindow):
 
         self._separator = _SidebarHandle(
             QtGui.QColor(THEMES["light"]["border"]),
-            QtGui.QColor(THEMES["light"]["accent"]),
+            QtGui.QColor(THEMES["light"]["focus_blue"]),
             self._resize_sidebar,
             self._reset_sidebar,
             self._body,
@@ -1207,10 +1191,8 @@ class _Viewer(QtWidgets.QMainWindow):
         )
 
         self._separator.set_colors(
-            self._theme_colors["border"], self._theme_colors["accent"]
+            self._theme_colors["border"], self._theme_colors["focus_blue"]
         )
-        for page in self._pages.values():
-            page.set_focus_color(self._theme_colors["focus_neutral"])
         self._tree.viewport().update()
 
     def _toggle_theme(self):
@@ -1284,7 +1266,6 @@ class _Viewer(QtWidgets.QMainWindow):
             self._previous_row = self._current_index
         self._current_index = row
         self._current_page = page
-        page.set_focus_color(self._theme_colors["focus_neutral"])
         self._stack.set_current(page)
         self._coord_lbl.setText("(x, y) = — , —")
         self._sync_toolbar_state()
@@ -1295,7 +1276,6 @@ class _Viewer(QtWidgets.QMainWindow):
         if page is None:
             page = _FigurePage(
                 self._figures[row],
-                self._theme_colors["focus_neutral"],
                 on_motion=self._on_canvas_motion,
                 on_toolbar_state=self._on_page_toolbar_state,
                 parent=self._stack,

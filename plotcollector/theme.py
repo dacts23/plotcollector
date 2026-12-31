@@ -12,10 +12,13 @@ THEMES = {
         "text_primary": "#0F172A",
         "text_secondary": "#475569",
         "text_muted": "#64748B",
-        "focus_neutral": "#64748B",
+        "focus_blue": "#6366F1",
         "accent": "#4F46E5",
         "accent_soft": "#EEF2FF",
         "hover_bg": "#F1F5F9",
+        "plot_hover_bg": "#E2EAF6",
+        "plot_selected_bg": "#DBE5FF",
+        "plot_selected_border": "#A5B4FC",
         "badge_bg": "#E2E8F0",
         "badge_text": "#475569",
     },
@@ -30,10 +33,13 @@ THEMES = {
         "text_primary": "#F1F5F9",
         "text_secondary": "#CBD5E1",
         "text_muted": "#94A3B8",
-        "focus_neutral": "#64748B",
+        "focus_blue": "#818CF8",
         "accent": "#818CF8",
         "accent_soft": "#1E1B4B",
         "hover_bg": "#1E293B",
+        "plot_hover_bg": "#27354C",
+        "plot_selected_bg": "#2D3A72",
+        "plot_selected_border": "#6366F1",
         "badge_bg": "#1E293B",
         "badge_text": "#94A3B8",
     },
@@ -140,11 +146,11 @@ def build_stylesheet(theme_name):
         }}
         QToolButton#IconToolButton:focus {{
             background: {t["hover_bg"]};
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["focus_blue"]};
         }}
         QToolButton#IconToolButton:checked:focus {{
             background: {t["accent_soft"]};
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["focus_blue"]};
         }}
         QToolButton#IconToolButton:disabled {{
             background: transparent;
@@ -174,7 +180,7 @@ def build_stylesheet(theme_name):
             border-radius: 8px;
         }}
         QFrame#SearchBox[focused="true"] {{
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["focus_blue"]};
         }}
         QLineEdit#SearchInput {{
             background: transparent;
@@ -213,7 +219,7 @@ def build_stylesheet(theme_name):
             border: 1px solid {t["border"]};
         }}
         QPushButton#SegmentButton:focus {{
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["focus_blue"]};
         }}
         QToolButton#SidebarToggleButton {{
             background: transparent;
@@ -229,7 +235,7 @@ def build_stylesheet(theme_name):
             color: {t["text_primary"]};
         }}
         QToolButton#SidebarToggleButton:focus {{
-            border: 1px solid {t["focus_neutral"]};
+            border: 1px solid {t["focus_blue"]};
             color: {t["text_primary"]};
         }}
         QToolButton#SidebarToggleButton:pressed {{
@@ -249,7 +255,7 @@ def build_stylesheet(theme_name):
             show-decoration-selected: 0;
         }}
         QTreeWidget#PlotTree:focus {{
-            border: 1px solid {t["focus_neutral"]};
+            border: 1px solid {t["focus_blue"]};
         }}
         QTreeWidget#PlotTree::item {{
             border: none;
@@ -272,7 +278,7 @@ def build_stylesheet(theme_name):
             min-height: 24px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {t["accent"]};
+            background: {t["focus_blue"]};
         }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
             height: 0px;
@@ -291,7 +297,7 @@ def build_stylesheet(theme_name):
             min-width: 24px;
         }}
         QScrollBar::handle:horizontal:hover {{
-            background: {t["accent"]};
+            background: {t["focus_blue"]};
         }}
         QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
             width: 0px;

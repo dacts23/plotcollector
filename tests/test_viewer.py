@@ -251,7 +251,7 @@ def test_plot_list_is_on_the_right(qapp):
     assert viewer._separator.line_width == 1
 
 
-def test_dropdown_and_tree_show_a_visible_focus_indicator(qapp):
+def test_dropdown_and_search_show_a_visible_focus_indicator(qapp):
     viewer = pc._Viewer(make_collected_figures("First", "Second"))
     viewer.show()
     qapp.processEvents()
@@ -259,7 +259,6 @@ def test_dropdown_and_tree_show_a_visible_focus_indicator(qapp):
     for focus_target, grab_target in (
         (viewer._names.buttons()[0], viewer._names.buttons()[0]),
         (viewer._search_input, viewer._search_box),
-        (viewer._tree, viewer._tree),
     ):
         viewer.setFocus()
         qapp.processEvents()
@@ -316,31 +315,26 @@ def test_toolbar_save_writes_the_displayed_figure(qapp, monkeypatch):
     assert signature == b"\x89PNG\r\n\x1a\n"
 
 
-def test_plot_canvas_shows_a_visible_focus_indicator(qapp):
+def test_plot_canvas_does_not_draw_a_focus_outline(qapp):
     viewer = pc._Viewer(make_collected_figures("First"))
     viewer.show()
     qapp.processEvents()
     canvas = viewer._pages[0].canvas
+    before = canvas.grab().toImage()
 
     viewer._tree.setFocus()
     qapp.processEvents()
-    unfocused = canvas.grab().toImage()
-    canvas.setFocus()
+    QtTest.QTest.mouseClick(
+        canvas,
+        QtCore.Qt.MouseButton.LeftButton,
+        pos=canvas.rect().center(),
+    )
     qapp.processEvents()
-    focused = canvas.grab().toImage()
+    assert canvas.hasFocus()
 
-    assert focused != unfocused
-    accent = viewer._theme_colors["accent"].name()
-    focus_neutral = viewer._theme_colors["focus_neutral"].name()
-    middle = focused.height() // 2
-    edge_colors = {
-        focused.pixelColor(x, middle).name() for x in range(4)
-    } | {
-        focused.pixelColor(x, middle).name()
-        for x in range(focused.width() - 4, focused.width())
-    }
-    assert accent not in edge_colors
-    assert focus_neutral in edge_colors
+    assert canvas.grab().toImage() == before
+    viewer.close()
+    qapp.processEvents()
 
 
 def test_plot_toolbar_and_canvas_are_keyboard_accessible(qapp):
@@ -366,6 +360,8 @@ def test_fixed_theme_has_readable_text_and_control_contrast():
             "sidebar_bg",
             "surface_subtle",
             "hover_bg",
+            "plot_hover_bg",
+            "plot_selected_bg",
         ):
             ratio = _contrast_ratio(text_primary, QtGui.QColor(tokens[surface]))
             assert ratio >= 4.5, (theme_name, surface, round(ratio, 2))
@@ -373,7 +369,7 @@ def test_fixed_theme_has_readable_text_and_control_contrast():
             QtGui.QColor(tokens["accent"]), QtGui.QColor(tokens["accent_soft"])
         )
         assert accent_ratio >= 4.5, (theme_name, "accent_soft", round(accent_ratio, 2))
-        focus = QtGui.QColor(tokens["focus_neutral"])
+        focus = QtGui.QColor(tokens["focus_blue"])
         for surface in (
             "app_bg",
             "toolbar_bg",
@@ -383,7 +379,7 @@ def test_fixed_theme_has_readable_text_and_control_contrast():
             "hover_bg",
         ):
             ratio = _contrast_ratio(focus, QtGui.QColor(tokens[surface]))
-            assert ratio >= 3.0, (theme_name, "focus_neutral", surface, round(ratio, 2))
+            assert ratio >= 3.0, (theme_name, "focus_blue", surface, round(ratio, 2))
 
 
 def test_list_rows_and_resize_handle_meet_minimum_target_sizes(qapp):
@@ -764,7 +760,7 @@ def test_sidebar_handle_emphasizes_on_hover(qapp):
     assert handle.grab().toImage() == normal
 
 
-def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
+def test_tree_delegate_uses_surface_background_and_blue_selection(qapp):
     figures = collect_figures(
         {"title": "First", "group": "Group"},
         {"title": "Second", "group": "Group"},
@@ -777,13 +773,16 @@ def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
     qapp.processEvents()
     selected_rect = tree.visualItemRect(viewer._plot_items[0])
     selected_image = tree.viewport().grab().toImage()
-    card_bg = viewer._theme_colors["card_bg"].name()
     surface = viewer._theme_colors["surface_subtle"].name()
     accent = viewer._theme_colors["accent"].name()
     accent_soft = viewer._theme_colors["accent_soft"].name()
+    selected_bg = viewer._theme_colors["plot_selected_bg"].name()
+    hover_bg = viewer._theme_colors["plot_hover_bg"].name()
     badge_bg = viewer._theme_colors["badge_bg"].name()
     y = selected_rect.center().y()
-    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == card_bg
+    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == selected_bg
+    assert selected_bg != surface
+    assert selected_bg != viewer._theme_colors["card_bg"].name()
     row_colors = {
         selected_image.pixelColor(x, y).name()
         for x in range(selected_rect.left() + 4, selected_rect.right() - 4, 2)
@@ -803,8 +802,28 @@ def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
     }
     assert badge_bg in group_colors
 
+    hovered_rect = tree.visualItemRect(viewer._plot_items[1])
+    hover_pos = hovered_rect.center()
+    hover_event = QtGui.QMouseEvent(
+        QtCore.QEvent.Type.MouseMove,
+        QtCore.QPointF(hover_pos),
+        QtCore.QPointF(tree.viewport().mapToGlobal(hover_pos)),
+        QtCore.Qt.MouseButton.NoButton,
+        QtCore.Qt.MouseButton.NoButton,
+        QtCore.Qt.KeyboardModifier.NoModifier,
+    )
+    QtWidgets.QApplication.sendEvent(tree.viewport(), hover_event)
+    qapp.processEvents()
+    hovered_image = tree.viewport().grab().toImage()
+    hover_y = hovered_rect.center().y()
+    assert (
+        hovered_image.pixelColor(hovered_rect.left() + 6, hover_y).name()
+        == hover_bg
+    )
+    assert hover_bg != surface
+
     border = viewer._theme_colors["border"].name()
-    focus_neutral = viewer._theme_colors["focus_neutral"].name()
+    focus_blue = viewer._theme_colors["focus_blue"].name()
     viewer.setFocus()
     qapp.processEvents()
     unfocused = tree.grab().toImage()
@@ -813,7 +832,6 @@ def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
         for y in range(3)
     }
     assert border in unfocused_top
-    assert accent not in unfocused_top
 
     tree.setFocus()
     qapp.processEvents()
@@ -822,8 +840,11 @@ def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
         focused.pixelColor(focused.width() // 2, y).name()
         for y in range(3)
     }
-    assert focus_neutral in focused_top
+    assert focused != unfocused
+    assert focus_blue in focused_top
     assert accent not in focused_top
+    viewer.close()
+    qapp.processEvents()
 
 
 def test_separator_hairline_sits_at_the_plot_edge(qapp):
