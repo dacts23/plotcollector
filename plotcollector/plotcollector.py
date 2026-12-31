@@ -106,8 +106,10 @@ _TOOLBAR_ACTION_KEYS = (
     "pan",
     "zoom",
     "configure_subplots",
+    "edit_parameters",
     "save_figure",
 )
+_RESIZE_DEBOUNCE_MS = 50
 
 
 def _text(value):
@@ -170,10 +172,94 @@ class _FigureCanvas(FigureCanvasQTAgg):
     def __init__(self, figure, focus_color):
         super().__init__(figure)
         self._focus_color = focus_color
+        self._committed_key = None
+        self._resize_snapshot = None
+        self._resize_timer = QtCore.QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._commit_resize)
 
     def set_focus_color(self, color):
         self._focus_color = color
         self.update()
+
+    def _capture_snapshot(self):
+        if self._resize_snapshot is not None or not hasattr(self, "renderer"):
+            return
+        buf = self.buffer_rgba()
+        h, w = buf.shape[:2]
+        img = QtGui.QImage(
+            bytes(buf), w, h, w * 4, QtGui.QImage.Format.Format_RGBA8888
+        ).copy()
+        img.setDevicePixelRatio(self.device_pixel_ratio)
+        self._resize_snapshot = img
+
+    def _size_key(self, size):
+        window = self.window()
+        if (
+            size.width() <= 0
+            or size.height() <= 0
+            or (window is not None and window.isMinimized())
+        ):
+            return None
+        return (size.width(), size.height(), self.device_pixel_ratio)
+
+    def resizeEvent(self, event):
+        if self.figure is None:
+            return
+        key = self._size_key(event.size())
+        if key is None:
+            QtWidgets.QWidget.resizeEvent(self, event)
+            return
+        if self._committed_key == key:
+            self._resize_timer.stop()
+            self._resize_snapshot = None
+            QtWidgets.QWidget.resizeEvent(self, event)
+            self.update()
+            return
+        if not hasattr(self, "renderer") or not self.isVisible():
+            self._resize_timer.stop()
+            self._resize_snapshot = None
+            self._committed_key = key
+            super().resizeEvent(event)
+            return
+        self._capture_snapshot()
+        self._draw_pending = False
+        QtWidgets.QWidget.resizeEvent(self, event)
+        self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
+        self.update()
+
+    def _commit_resize(self):
+        self._resize_timer.stop()
+        self._resize_snapshot = None
+        if self.figure is None or not self.isVisible():
+            return
+        size = self.size()
+        key = self._size_key(size)
+        if key is None:
+            return
+        if self._committed_key == key:
+            self.update()
+            return
+        self._committed_key = key
+        super().resizeEvent(QtGui.QResizeEvent(size, size))
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.figure is None:
+            return
+        key = self._size_key(self.size())
+        if key is not None and key != self._committed_key:
+            self._commit_resize()
+
+    def flush_resize(self):
+        if self._resize_timer.isActive() or self._resize_snapshot is not None:
+            self._commit_resize()
+
+    def stop_pending_work(self):
+        self._resize_timer.stop()
+        self._resize_snapshot = None
+        self._draw_pending = False
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -184,7 +270,15 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self.update()
 
     def paintEvent(self, event):
-        super().paintEvent(event)
+        if self._resize_snapshot is not None:
+            painter = QtGui.QPainter(self)
+            try:
+                painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(self.rect(), self._resize_snapshot)
+            finally:
+                painter.end()
+        else:
+            super().paintEvent(event)
         if self.hasFocus():
             painter = QtGui.QPainter(self)
             painter.setPen(QtGui.QPen(self._focus_color, 2))
@@ -251,7 +345,7 @@ class _FigurePage(QtWidgets.QWidget):
         for callbacks in list(self.canvas.callbacks.callbacks.values()):
             for callback_id in list(callbacks):
                 self.canvas.mpl_disconnect(callback_id)
-        self.canvas._draw_pending = False
+        self.canvas.stop_pending_work()
         figure = self.canvas.figure
         if figure is not None:
             FigureCanvasAgg(figure)
@@ -676,12 +770,12 @@ class _Viewer(QtWidgets.QMainWindow):
     def _build_toolbar(self):
         bar = QtWidgets.QFrame()
         bar.setObjectName("TopToolbar")
-        bar.setFixedHeight(48)
+        bar.setFixedHeight(36)
         self._toolbar = bar
 
         layout = QtWidgets.QHBoxLayout(bar)
-        layout.setContentsMargins(14, 0, 14, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 0, 10, 0)
+        layout.setSpacing(4)
 
         self._btn_home = self._make_tool_btn("Home", "Reset view (Home)")
         self._btn_back = self._make_tool_btn("Back", "Previous view")
@@ -693,6 +787,9 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_subplots = self._make_tool_btn(
             "Configure subplots", "Configure subplots"
         )
+        self._btn_customize = self._make_tool_btn(
+            "Customize plot", "Edit axis, curve, and image parameters"
+        )
         self._btn_save = self._make_tool_btn("Save figure", "Export figure")
 
         self._btn_home.clicked.connect(lambda: self._call_mpl("home"))
@@ -703,6 +800,9 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_subplots.clicked.connect(
             lambda: self._call_mpl("configure_subplots")
         )
+        self._btn_customize.clicked.connect(
+            lambda: self._call_mpl("edit_parameters")
+        )
         self._btn_save.clicked.connect(lambda: self._call_mpl("save_figure"))
 
         self._plot_toolbar_buttons = {
@@ -712,6 +812,7 @@ class _Viewer(QtWidgets.QMainWindow):
             "pan": self._btn_pan,
             "zoom": self._btn_zoom,
             "configure_subplots": self._btn_subplots,
+            "edit_parameters": self._btn_customize,
             "save_figure": self._btn_save,
         }
 
@@ -721,7 +822,7 @@ class _Viewer(QtWidgets.QMainWindow):
         for btn in (self._btn_pan, self._btn_zoom):
             layout.addWidget(btn)
         layout.addWidget(self._make_vsep())
-        for btn in (self._btn_subplots, self._btn_save):
+        for btn in (self._btn_subplots, self._btn_customize, self._btn_save):
             layout.addWidget(btn)
 
         layout.addStretch(1)
@@ -729,10 +830,10 @@ class _Viewer(QtWidgets.QMainWindow):
         self._coord_pill = QtWidgets.QFrame()
         self._coord_pill.setObjectName("CoordPill")
         coord_layout = QtWidgets.QHBoxLayout(self._coord_pill)
-        coord_layout.setContentsMargins(10, 4, 12, 4)
-        coord_layout.setSpacing(6)
+        coord_layout.setContentsMargins(8, 2, 10, 2)
+        coord_layout.setSpacing(5)
         self._coord_icon_lbl = QtWidgets.QLabel()
-        self._coord_icon_lbl.setFixedSize(14, 14)
+        self._coord_icon_lbl.setFixedSize(13, 13)
         self._coord_lbl = QtWidgets.QLabel("(x, y) = — , —")
         self._coord_lbl.setObjectName("CoordText")
         coord_layout.addWidget(self._coord_icon_lbl)
@@ -845,8 +946,8 @@ class _Viewer(QtWidgets.QMainWindow):
         btn.setToolTip(tooltip)
         btn.setCheckable(checkable)
         btn.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
-        btn.setFixedSize(32, 32)
-        btn.setIconSize(QtCore.QSize(17, 17))
+        btn.setFixedSize(26, 26)
+        btn.setIconSize(QtCore.QSize(15, 15))
         btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         btn.installEventFilter(self)
         self._sync_toolbar_button(btn)
@@ -855,7 +956,7 @@ class _Viewer(QtWidgets.QMainWindow):
     def _make_vsep(self):
         sep = QtWidgets.QFrame()
         sep.setObjectName("ToolbarDivider")
-        sep.setFixedSize(1, 20)
+        sep.setFixedSize(1, 16)
         return sep
 
     @staticmethod
@@ -914,19 +1015,20 @@ class _Viewer(QtWidgets.QMainWindow):
         self.setStyleSheet(build_stylesheet(theme_name))
 
         icon_color = t["text_secondary"]
-        self._btn_home.setIcon(make_svg_icon("home", icon_color))
-        self._btn_back.setIcon(make_svg_icon("back", icon_color))
-        self._btn_forward.setIcon(make_svg_icon("forward", icon_color))
-        self._btn_pan.setIcon(make_svg_icon("pan", icon_color))
-        self._btn_zoom.setIcon(make_svg_icon("zoom", icon_color))
-        self._btn_subplots.setIcon(make_svg_icon("subplots", icon_color))
-        self._btn_save.setIcon(make_svg_icon("save", icon_color))
-        self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color))
+        self._btn_home.setIcon(make_svg_icon("home", icon_color, 15))
+        self._btn_back.setIcon(make_svg_icon("back", icon_color, 15))
+        self._btn_forward.setIcon(make_svg_icon("forward", icon_color, 15))
+        self._btn_pan.setIcon(make_svg_icon("pan", icon_color, 15))
+        self._btn_zoom.setIcon(make_svg_icon("zoom", icon_color, 15))
+        self._btn_subplots.setIcon(make_svg_icon("subplots", icon_color, 15))
+        self._btn_customize.setIcon(make_svg_icon("customize", icon_color, 15))
+        self._btn_save.setIcon(make_svg_icon("save", icon_color, 15))
+        self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color, 15))
         self._btn_theme.setIcon(
-            make_svg_icon("moon" if theme_name == "light" else "sun", icon_color)
+            make_svg_icon("moon" if theme_name == "light" else "sun", icon_color, 15)
         )
         self._coord_icon_lbl.setPixmap(
-            make_svg_pixmap("crosshair", t["text_muted"], 14)
+            make_svg_pixmap("crosshair", t["text_muted"], 13)
         )
         self._search_icon_lbl.setPixmap(
             make_svg_pixmap("search", t["text_muted"], 14)
@@ -1010,6 +1112,7 @@ class _Viewer(QtWidgets.QMainWindow):
     def _call_mpl(self, method_name):
         if self._current_page is None:
             return
+        self._current_page.canvas.flush_resize()
         method = getattr(self._current_page.toolbar, method_name, None)
         if method is not None:
             method()
@@ -1114,14 +1217,17 @@ class _Viewer(QtWidgets.QMainWindow):
         if not self._sidebar_visible:
             self._separator.hide()
             return
-        self._separator.setGeometry(
+        target = QtCore.QRect(
             self._sidebar.x() - self._separator.width(),
             self._sidebar.y(),
             self._separator.width(),
             self._sidebar.height(),
         )
-        self._separator.show()
-        self._separator.raise_()
+        if self._separator.geometry() != target:
+            self._separator.setGeometry(target)
+        if not self._separator.isVisible():
+            self._separator.show()
+            self._separator.raise_()
 
     def _rename(self, mode):
         for index, item in self._plot_items.items():

@@ -35,7 +35,7 @@ Figures with the same `fig.g` value are grouped under a collapsible group. The *
 
 If the chosen field is missing, the name falls back to the Auto order.
 
-The viewer provides a top toolbar with navigation/pan/zoom/subplot/save controls and a live coordinate readout, a live search box (`Ctrl+F`), a Light/Dark theme toggle (`Ctrl+T`), and a collapsible inspector sidebar (`Ctrl+B`), while leaving your Matplotlib figures unmodified. Drag the separator to resize the list, or double-click it to reset. Use Left, Right, or Space on a focused group header to collapse or expand it.
+The viewer provides a top toolbar with navigation/pan/zoom/subplot/customize/save controls and a live coordinate readout, a live search box (`Ctrl+F`), a Light/Dark theme toggle (`Ctrl+T`), and a collapsible inspector sidebar (`Ctrl+B`), while leaving your Matplotlib figures unmodified. Drag the separator to resize the list, or double-click it to reset. Use Left, Right, or Space on a focused group header to collapse or expand it.
 
 Figures stay live while the viewer is open, so memory use grows with the number and size of collected figures. If there are no open pyplot figures, `plc.view()` returns without opening a window.
 

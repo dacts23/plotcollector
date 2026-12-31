@@ -820,6 +820,7 @@ def test_toolbar_has_a_hairline_separator_above_the_figure(qapp):
         for x in range(10, image.width() - 10)
     }
     assert border in bottom_row
+    assert viewer._toolbar.height() == 36
 
 
 def test_top_toolbar_pan_zoom_and_page_state_sync(qapp):
@@ -1029,12 +1030,141 @@ def test_sidebar_toggle_and_focus_search_shortcuts(qapp):
 def test_inline_label_icons_keep_hidpi_dpr(qapp):
     from plotcollector.theme import make_svg_pixmap
 
-    pm = make_svg_pixmap("crosshair", "#64748B", 14)
-    assert pm.size() == QtCore.QSize(28, 28)
+    pm = make_svg_pixmap("crosshair", "#64748B", 13)
+    assert pm.size() == QtCore.QSize(26, 26)
     assert pm.devicePixelRatio() == 2
     search_pm = make_svg_pixmap("search", "#64748B", 14)
     assert search_pm.size() == QtCore.QSize(28, 28)
     assert search_pm.devicePixelRatio() == 2
+
+
+def test_rapid_resizing_debounces_expensive_canvas_draws(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+
+    draws = []
+    original_draw = canvas.draw
+
+    def counted_draw(*args, **kwargs):
+        draws.append(1)
+        return original_draw(*args, **kwargs)
+
+    canvas.draw = counted_draw
+    for width in range(1000, 1200, 20):
+        viewer.resize(width, 760)
+        qapp.processEvents()
+        canvas.grab()
+    assert draws == []
+
+    QtTest.QTest.qWait(pc._RESIZE_DEBOUNCE_MS + 40)
+    qapp.processEvents()
+    assert len(draws) == 1
+    assert canvas._resize_snapshot is None
+
+
+def test_resize_to_same_size_skips_redraw(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+
+    draws = []
+    original_draw = canvas.draw
+
+    def counted_draw(*args, **kwargs):
+        draws.append(1)
+        return original_draw(*args, **kwargs)
+
+    canvas.draw = counted_draw
+    same = canvas.size()
+    canvas.resizeEvent(QtGui.QResizeEvent(same, same))
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._RESIZE_DEBOUNCE_MS + 40)
+    qapp.processEvents()
+    assert draws == []
+
+
+def test_customize_toolbar_button_invokes_edit_parameters(qapp, monkeypatch):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    assert viewer._btn_customize.isEnabled() is True
+    assert viewer._btn_customize.accessibleName() == "Customize plot"
+
+    called = []
+    monkeypatch.setattr(
+        viewer._pages[0].toolbar,
+        "edit_parameters",
+        lambda: called.append(True),
+    )
+    viewer._btn_customize.click()
+    qapp.processEvents()
+    assert called == [True]
+
+
+def test_toolbar_action_flushes_pending_resize(qapp, monkeypatch):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+
+    viewer.resize(1100, 740)
+    qapp.processEvents()
+    assert canvas._resize_timer.isActive() is True
+
+    seen = []
+    monkeypatch.setattr(
+        viewer._pages[0].toolbar,
+        "edit_parameters",
+        lambda: seen.append(
+            (canvas._resize_timer.isActive(), canvas._committed_key)
+        ),
+    )
+    viewer._btn_customize.click()
+    qapp.processEvents()
+    expected_key = (canvas.width(), canvas.height(), canvas.device_pixel_ratio)
+    assert seen == [(False, expected_key)]
+
+
+def test_switching_pages_mid_resize_skips_hidden_draw_and_commits_on_return(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+    canvas0 = viewer._pages[0].canvas
+    canvas0.draw()
+    qapp.processEvents()
+
+    draws0 = []
+    original_draw = canvas0.draw
+    canvas0.draw = lambda *args, **kwargs: (
+        draws0.append(1),
+        original_draw(*args, **kwargs),
+    )[1]
+
+    viewer.resize(1120, 740)
+    qapp.processEvents()
+    select(viewer, 1)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._RESIZE_DEBOUNCE_MS + 40)
+    qapp.processEvents()
+    assert draws0 == []
+
+    select(viewer, 0)
+    qapp.processEvents()
+    assert len(draws0) == 1
+    assert canvas0._committed_key == (
+        canvas0.width(),
+        canvas0.height(),
+        canvas0.device_pixel_ratio,
+    )
 
 
 def test_closing_with_pending_draw_clears_draw_pending_without_error(qapp):
