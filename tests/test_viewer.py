@@ -330,6 +330,17 @@ def test_plot_canvas_shows_a_visible_focus_indicator(qapp):
     focused = canvas.grab().toImage()
 
     assert focused != unfocused
+    accent = viewer._theme_colors["accent"].name()
+    focus_neutral = viewer._theme_colors["focus_neutral"].name()
+    middle = focused.height() // 2
+    edge_colors = {
+        focused.pixelColor(x, middle).name() for x in range(4)
+    } | {
+        focused.pixelColor(x, middle).name()
+        for x in range(focused.width() - 4, focused.width())
+    }
+    assert accent not in edge_colors
+    assert focus_neutral in edge_colors
 
 
 def test_plot_toolbar_and_canvas_are_keyboard_accessible(qapp):
@@ -362,6 +373,17 @@ def test_fixed_theme_has_readable_text_and_control_contrast():
             QtGui.QColor(tokens["accent"]), QtGui.QColor(tokens["accent_soft"])
         )
         assert accent_ratio >= 4.5, (theme_name, "accent_soft", round(accent_ratio, 2))
+        focus = QtGui.QColor(tokens["focus_neutral"])
+        for surface in (
+            "app_bg",
+            "toolbar_bg",
+            "card_bg",
+            "sidebar_bg",
+            "surface_subtle",
+            "hover_bg",
+        ):
+            ratio = _contrast_ratio(focus, QtGui.QColor(tokens[surface]))
+            assert ratio >= 3.0, (theme_name, "focus_neutral", surface, round(ratio, 2))
 
 
 def test_list_rows_and_resize_handle_meet_minimum_target_sizes(qapp):
@@ -505,6 +527,83 @@ def test_groups_can_be_toggled_with_the_keyboard(qapp):
     assert not group.isExpanded()
 
 
+def test_keyboard_arrows_skip_group_headers(qapp):
+    figures = collect_figures(
+        {"title": "A1", "group": "Alpha"},
+        {"title": "A2", "group": "Alpha"},
+        {"title": "B1", "group": "Beta"},
+        {"title": "B2", "group": "Beta"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    tree = viewer._tree
+    beta = tree.topLevelItem(1)
+    beta.setExpanded(True)
+    select(viewer, 1)
+    tree.setFocus()
+    qapp.processEvents()
+
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert viewer._current_index == 2
+    assert tree.currentItem() is viewer._plot_items[2]
+
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Up)
+    qapp.processEvents()
+    assert viewer._current_index == 1
+    assert tree.currentItem() is viewer._plot_items[1]
+
+    beta.setExpanded(False)
+    qapp.processEvents()
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert viewer._current_index == 2
+    assert beta.isExpanded() is True
+
+    select(viewer, 3)
+    tree.setFocus()
+    qapp.processEvents()
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert viewer._current_index == 3
+    assert tree.currentItem() is viewer._plot_items[3]
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_arrow_keys_recover_when_search_hides_current_plot(qapp):
+    figures = collect_figures(
+        {"title": "Alpha One", "group": "Alpha"},
+        {"title": "Beta Plot", "group": "Beta"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    tree = viewer._tree
+    select(viewer, 1)
+    viewer._search_input.setText("alpha")
+    qapp.processEvents()
+    assert tree.currentItem().isHidden()
+
+    tree.setFocus()
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert viewer._current_index == 0
+    assert tree.currentItem() is viewer._plot_items[0]
+    assert not tree.currentItem().isHidden()
+
+    select(viewer, 1)
+    qapp.processEvents()
+    assert tree.currentItem().isHidden()
+    tree.setFocus()
+    QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_Up)
+    qapp.processEvents()
+    assert viewer._current_index == 0
+    viewer.close()
+    qapp.processEvents()
+
+
 def test_clicking_group_row_toggles_it(qapp):
     figures = collect_figures(
         {"title": "First", "group": "Group"},
@@ -539,6 +638,62 @@ def test_clicking_group_row_toggles_it(qapp):
     )
     qapp.processEvents()
     assert group.isExpanded() is not before_double_click
+
+
+def test_plot_groups_toggle_button_collapses_and_expands_all_groups(qapp):
+    figures = collect_figures(
+        {"title": "A1", "group": "Alpha"},
+        {"title": "A2", "group": "Alpha"},
+        {"title": "B1", "group": "Beta"},
+        {"title": "B2", "group": "Beta"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    tree = viewer._tree
+    alpha = tree.topLevelItem(0)
+    beta = tree.topLevelItem(1)
+    button = viewer._groups_toggle
+    assert button.isVisible()
+    assert button.accessibleName()
+    assert button.toolTip()
+    assert alpha.isExpanded() is True
+    assert beta.isExpanded() is False
+    assert button.text() == "Collapse all"
+
+    button.click()
+    qapp.processEvents()
+    assert alpha.isExpanded() is False
+    assert beta.isExpanded() is False
+    assert button.text() == "Expand all"
+
+    button.click()
+    qapp.processEvents()
+    assert alpha.isExpanded() is True
+    assert beta.isExpanded() is True
+    assert button.text() == "Collapse all"
+
+    alpha.setExpanded(False)
+    qapp.processEvents()
+    assert button.text() == "Collapse all"
+    button.click()
+    qapp.processEvents()
+    assert alpha.isExpanded() is False
+    assert beta.isExpanded() is False
+    assert button.text() == "Expand all"
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_plot_groups_toggle_is_hidden_when_there_are_no_groups(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+
+    assert viewer._plots_header.isVisible() is False
+    assert viewer._groups_toggle.isVisible() is False
+    viewer.close()
+    qapp.processEvents()
 
 
 def test_group_headers_are_bold_while_plot_names_are_not(qapp):
@@ -609,7 +764,7 @@ def test_sidebar_handle_emphasizes_on_hover(qapp):
     assert handle.grab().toImage() == normal
 
 
-def test_tree_delegate_renders_selected_pill_dot_and_group_badge(qapp):
+def test_tree_delegate_uses_surface_background_and_neutral_selected_row(qapp):
     figures = collect_figures(
         {"title": "First", "group": "Group"},
         {"title": "Second", "group": "Group"},
@@ -622,16 +777,23 @@ def test_tree_delegate_renders_selected_pill_dot_and_group_badge(qapp):
     qapp.processEvents()
     selected_rect = tree.visualItemRect(viewer._plot_items[0])
     selected_image = tree.viewport().grab().toImage()
-    accent_soft = viewer._theme_colors["accent_soft"].name()
+    card_bg = viewer._theme_colors["card_bg"].name()
+    surface = viewer._theme_colors["surface_subtle"].name()
     accent = viewer._theme_colors["accent"].name()
+    accent_soft = viewer._theme_colors["accent_soft"].name()
     badge_bg = viewer._theme_colors["badge_bg"].name()
     y = selected_rect.center().y()
-    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == accent_soft
-    dot_colors = {
+    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == card_bg
+    row_colors = {
         selected_image.pixelColor(x, y).name()
-        for x in range(selected_rect.left() + 8, selected_rect.left() + 20)
+        for x in range(selected_rect.left() + 4, selected_rect.right() - 4, 2)
     }
-    assert accent in dot_colors
+    assert accent not in row_colors
+    assert accent_soft not in row_colors
+    assert (
+        selected_image.pixelColor(5, selected_image.height() - 10).name()
+        == surface
+    )
 
     group_rect = tree.visualItemRect(tree.topLevelItem(0))
     gy = group_rect.center().y()
@@ -640,6 +802,28 @@ def test_tree_delegate_renders_selected_pill_dot_and_group_badge(qapp):
         for x in range(group_rect.right() - 36, group_rect.right() - 6)
     }
     assert badge_bg in group_colors
+
+    border = viewer._theme_colors["border"].name()
+    focus_neutral = viewer._theme_colors["focus_neutral"].name()
+    viewer.setFocus()
+    qapp.processEvents()
+    unfocused = tree.grab().toImage()
+    unfocused_top = {
+        unfocused.pixelColor(unfocused.width() // 2, y).name()
+        for y in range(3)
+    }
+    assert border in unfocused_top
+    assert accent not in unfocused_top
+
+    tree.setFocus()
+    qapp.processEvents()
+    focused = tree.grab().toImage()
+    focused_top = {
+        focused.pixelColor(focused.width() // 2, y).name()
+        for y in range(3)
+    }
+    assert focus_neutral in focused_top
+    assert accent not in focused_top
 
 
 def test_separator_hairline_sits_at_the_plot_edge(qapp):
@@ -974,6 +1158,30 @@ def test_live_coordinate_readout_tracks_active_canvas(qapp):
     assert viewer._coord_lbl.text() == "(x, y) = — , —"
 
 
+def test_coordinate_readout_is_plain_text_on_the_toolbar(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    toolbar = viewer._toolbar
+    label = viewer._coord_lbl
+    rect = label.geometry()
+    image = toolbar.grab().toImage()
+    toolbar_bg = viewer._theme_colors["toolbar_bg"].name()
+    corners = (
+        rect.topLeft() + QtCore.QPoint(1, 1),
+        rect.topRight() + QtCore.QPoint(-1, 1),
+        rect.bottomLeft() + QtCore.QPoint(1, -1),
+        rect.bottomRight() + QtCore.QPoint(-1, -1),
+    )
+
+    assert label.parentWidget() is toolbar
+    assert {
+        image.pixelColor(point).name() for point in corners
+    } == {toolbar_bg}
+    viewer.close()
+    qapp.processEvents()
+
+
 def test_live_search_filters_groups_and_loose_items(qapp):
     figures = collect_figures(
         {"title": "Alpha One", "description": "lookup", "group": "Group A"},
@@ -1100,7 +1308,7 @@ def test_sidebar_toggle_and_focus_search_shortcuts(qapp):
 def test_inline_label_icons_keep_hidpi_dpr(qapp):
     from plotcollector.theme import make_svg_pixmap
 
-    pm = make_svg_pixmap("crosshair", "#64748B", 13)
+    pm = make_svg_pixmap("sidebar", "#64748B", 13)
     assert pm.size() == QtCore.QSize(26, 26)
     assert pm.devicePixelRatio() == 2
     search_pm = make_svg_pixmap("search", "#64748B", 14)
@@ -1267,6 +1475,28 @@ def test_prefetch_follows_visible_group_order(qapp):
     qapp.processEvents()
 
     assert 1 in viewer._pages
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_prefetch_includes_next_plot_in_collapsed_group(qapp):
+    figures = collect_figures(
+        {"title": "A1", "group": "Alpha"},
+        {"title": "A2", "group": "Alpha"},
+        {"title": "B1", "group": "Beta"},
+        {"title": "B2", "group": "Beta"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    assert viewer._tree.topLevelItem(1).isExpanded() is False
+
+    select(viewer, 1)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+
+    assert 2 in viewer._pages
     viewer.close()
     qapp.processEvents()
 

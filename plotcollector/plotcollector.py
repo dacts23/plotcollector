@@ -323,7 +323,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
                     painter.end()
         if self.hasFocus():
             painter = QtGui.QPainter(self)
-            painter.setPen(QtGui.QPen(self._focus_color, 2))
+            painter.setPen(QtGui.QPen(self._focus_color, 1))
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
@@ -424,7 +424,64 @@ class _PlotTree(QtWidgets.QTreeWidget):
         # _PlotTreeDelegate paints group chevrons directly; skip native branch chrome.
         return
 
+    def _ordered_items(self):
+        items = []
+        for index in range(self.topLevelItemCount()):
+            item = self.topLevelItem(index)
+            if item.isHidden():
+                continue
+            items.append(item)
+            if item.data(0, _ROLE_IS_GROUP):
+                for child_index in range(item.childCount()):
+                    child = item.child(child_index)
+                    if not child.isHidden():
+                        items.append(child)
+        return items
+
+    def ordered_plot_items(self):
+        return [
+            item
+            for item in self._ordered_items()
+            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) is not None
+        ]
+
+    def _select_adjacent_plot(self, step):
+        current = self.currentItem()
+        items = self._ordered_items()
+        if current not in items:
+            plots = [
+                item
+                for item in items
+                if item.data(0, QtCore.Qt.ItemDataRole.UserRole) is not None
+            ]
+            if not plots:
+                return False
+            item = plots[0] if step > 0 else plots[-1]
+        else:
+            index = items.index(current) + step
+            item = None
+            while 0 <= index < len(items):
+                candidate = items[index]
+                if candidate.data(0, QtCore.Qt.ItemDataRole.UserRole) is not None:
+                    item = candidate
+                    break
+                index += step
+            if item is None:
+                return False
+        parent = item.parent()
+        if parent is not None and not parent.isExpanded():
+            parent.setExpanded(True)
+        self.setCurrentItem(item)
+        self.scrollToItem(item)
+        return True
+
     def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key.Key_Up, QtCore.Qt.Key.Key_Down):
+            self._select_adjacent_plot(
+                -1 if event.key() == QtCore.Qt.Key.Key_Up else 1
+            )
+            event.accept()
+            return
         item = self.currentItem()
         if (
             event.key() == QtCore.Qt.Key.Key_Space
@@ -465,8 +522,8 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
         is_hovered = bool(option.state & _STYLE_STATE.State_MouseOver)
 
         if is_selected and not is_group:
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(t["accent_soft"]))
+            painter.setPen(QtGui.QPen(QtGui.QColor(t["border"]), 1))
+            painter.setBrush(QtGui.QColor(t["card_bg"]))
             painter.drawRoundedRect(rect, 7, 7)
         elif is_hovered:
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -548,21 +605,17 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
                 painter.setPen(QtGui.QColor(t["badge_text"]))
                 painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, str(count))
         else:
-            if is_selected:
-                dot_y = rect.center().y() - 3
-                painter.setPen(QtCore.Qt.PenStyle.NoPen)
-                painter.setBrush(QtGui.QColor(t["accent"]))
-                painter.drawEllipse(rect.left() + 8, dot_y, 6, 6)
-
             font = QtGui.QFont(option.font)
             font.setWeight(
-                _FONT_WEIGHT.Medium if is_selected else _FONT_WEIGHT.Normal
+                _FONT_WEIGHT.DemiBold if is_selected else _FONT_WEIGHT.Normal
             )
             painter.setFont(font)
             painter.setPen(
-                QtGui.QColor(t["accent"] if is_selected else t["text_secondary"])
+                QtGui.QColor(
+                    t["text_primary"] if is_selected else t["text_secondary"]
+                )
             )
-            text_rect = rect.adjusted(20, 0, -8, 0)
+            text_rect = rect.adjusted(10, 0, -8, 0)
             elided = painter.fontMetrics().elidedText(
                 text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
             )
@@ -840,6 +893,7 @@ class _Viewer(QtWidgets.QMainWindow):
             self._tree.setCurrentItem(self._plot_items[0])
         else:
             self._sync_toolbar_state()
+        self._sync_groups_toggle()
         self._tree.setFocus()
 
     def _build_toolbar(self):
@@ -902,18 +956,9 @@ class _Viewer(QtWidgets.QMainWindow):
 
         layout.addStretch(1)
 
-        self._coord_pill = QtWidgets.QFrame()
-        self._coord_pill.setObjectName("CoordPill")
-        coord_layout = QtWidgets.QHBoxLayout(self._coord_pill)
-        coord_layout.setContentsMargins(8, 2, 10, 2)
-        coord_layout.setSpacing(5)
-        self._coord_icon_lbl = QtWidgets.QLabel()
-        self._coord_icon_lbl.setFixedSize(13, 13)
         self._coord_lbl = QtWidgets.QLabel("(x, y) = — , —")
         self._coord_lbl.setObjectName("CoordText")
-        coord_layout.addWidget(self._coord_icon_lbl)
-        coord_layout.addWidget(self._coord_lbl)
-        layout.addWidget(self._coord_pill)
+        layout.addWidget(self._coord_lbl)
 
         layout.addStretch(1)
 
@@ -997,6 +1042,27 @@ class _Viewer(QtWidgets.QMainWindow):
         divider.setFixedHeight(1)
         sidebar_layout.addWidget(divider)
 
+        self._plots_header = QtWidgets.QWidget()
+        plots_header_layout = QtWidgets.QHBoxLayout(self._plots_header)
+        plots_header_layout.setContentsMargins(0, 0, 0, 0)
+        plots_header_layout.setSpacing(6)
+        plots_label = QtWidgets.QLabel("Plots")
+        plots_label.setObjectName("SidebarLabel")
+        self._groups_toggle = QtWidgets.QToolButton()
+        self._groups_toggle.setObjectName("SidebarToggleButton")
+        self._groups_toggle.setText("Collapse all")
+        self._groups_toggle.setToolButtonStyle(
+            QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly
+        )
+        self._groups_toggle.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._groups_toggle.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self._groups_toggle.clicked.connect(self._toggle_all_groups)
+        plots_header_layout.addWidget(plots_label)
+        plots_header_layout.addStretch(1)
+        plots_header_layout.addWidget(self._groups_toggle)
+        self._plots_header.setVisible(False)
+        sidebar_layout.addWidget(self._plots_header)
+
         self._tree = _PlotTree()
         self._tree.setObjectName("PlotTree")
         self._tree.setHeaderHidden(True)
@@ -1010,6 +1076,8 @@ class _Viewer(QtWidgets.QMainWindow):
         self._tree.setStyle(self._tree._style)
         self._tree_delegate = _PlotTreeDelegate(self._tree)
         self._tree.setItemDelegate(self._tree_delegate)
+        self._tree.itemExpanded.connect(self._sync_groups_toggle)
+        self._tree.itemCollapsed.connect(self._sync_groups_toggle)
         sidebar_layout.addWidget(self._tree, 1)
 
         return sidebar
@@ -1075,6 +1143,38 @@ class _Viewer(QtWidgets.QMainWindow):
 
         for group_item in self._groups.values():
             group_item.setData(0, _ROLE_COUNT, group_item.childCount())
+        self._sync_groups_toggle()
+
+    def _sync_groups_toggle(self, *_args):
+        has_groups = bool(self._groups)
+        self._plots_header.setVisible(has_groups)
+        if not has_groups:
+            return
+        all_collapsed = all(
+            not group.isExpanded() for group in self._groups.values()
+        )
+        label = "Expand all" if all_collapsed else "Collapse all"
+        self._groups_toggle.setText(label)
+        self._groups_toggle.setAccessibleName(
+            "Expand all plot groups"
+            if all_collapsed
+            else "Collapse all plot groups"
+        )
+        self._groups_toggle.setToolTip(
+            "Expand all plot groups"
+            if all_collapsed
+            else "Collapse all plot groups"
+        )
+
+    def _toggle_all_groups(self):
+        if not self._groups:
+            return
+        expand = all(
+            not group.isExpanded() for group in self._groups.values()
+        )
+        for group in self._groups.values():
+            group.setExpanded(expand)
+        self._sync_groups_toggle()
 
     def _apply_theme(self, theme_name="light"):
         self._theme = theme_name
@@ -1102,9 +1202,6 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_theme.setIcon(
             make_svg_icon("moon" if theme_name == "light" else "sun", icon_color, 15)
         )
-        self._coord_icon_lbl.setPixmap(
-            make_svg_pixmap("crosshair", t["text_muted"], 13)
-        )
         self._search_icon_lbl.setPixmap(
             make_svg_pixmap("search", t["text_muted"], 14)
         )
@@ -1113,7 +1210,7 @@ class _Viewer(QtWidgets.QMainWindow):
             self._theme_colors["border"], self._theme_colors["accent"]
         )
         for page in self._pages.values():
-            page.set_focus_color(self._theme_colors["accent"])
+            page.set_focus_color(self._theme_colors["focus_neutral"])
         self._tree.viewport().update()
 
     def _toggle_theme(self):
@@ -1187,7 +1284,7 @@ class _Viewer(QtWidgets.QMainWindow):
             self._previous_row = self._current_index
         self._current_index = row
         self._current_page = page
-        page.set_focus_color(self._theme_colors["accent"])
+        page.set_focus_color(self._theme_colors["focus_neutral"])
         self._stack.set_current(page)
         self._coord_lbl.setText("(x, y) = — , —")
         self._sync_toolbar_state()
@@ -1198,7 +1295,7 @@ class _Viewer(QtWidgets.QMainWindow):
         if page is None:
             page = _FigurePage(
                 self._figures[row],
-                self._theme_colors["accent"],
+                self._theme_colors["focus_neutral"],
                 on_motion=self._on_canvas_motion,
                 on_toolbar_state=self._on_page_toolbar_state,
                 parent=self._stack,
@@ -1207,28 +1304,6 @@ class _Viewer(QtWidgets.QMainWindow):
             if self._resize_held:
                 page.canvas.set_resize_held(True)
         return page
-
-    def _visible_plot_indices(self):
-        rows = []
-        for index in range(self._tree.topLevelItemCount()):
-            item = self._tree.topLevelItem(index)
-            if item.isHidden():
-                continue
-            if item.data(0, _ROLE_IS_GROUP):
-                if not item.isExpanded():
-                    continue
-                children = (item.child(i) for i in range(item.childCount()))
-                for child in children:
-                    if child.isHidden():
-                        continue
-                    row = child.data(0, QtCore.Qt.ItemDataRole.UserRole)
-                    if row is not None:
-                        rows.append(row)
-            else:
-                row = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
-                if row is not None:
-                    rows.append(row)
-        return rows
 
     def _schedule_prefetch(self):
         if self._previous_row is None or len(self._figures) < 2:
@@ -1240,20 +1315,23 @@ class _Viewer(QtWidgets.QMainWindow):
         current = self._current_index
         if current is None or not self.isVisible() or self.isMinimized():
             return
-        visible = self._visible_plot_indices()
-        if current not in visible:
+        ordered = [
+            item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+            for item in self._tree.ordered_plot_items()
+        ]
+        if current not in ordered:
             return
-        position = visible.index(current)
+        position = ordered.index(current)
         step = 1
-        if self._previous_row in visible:
-            if position < visible.index(self._previous_row):
+        if self._previous_row in ordered:
+            if position < ordered.index(self._previous_row):
                 step = -1
         elif self._previous_row is not None and current < self._previous_row:
             step = -1
         target_position = position + step
-        if not 0 <= target_position < len(visible):
+        if not 0 <= target_position < len(ordered):
             return
-        row = visible[target_position]
+        row = ordered[target_position]
         if row in self._pages:
             return
         if self._prefetched_row is not None:

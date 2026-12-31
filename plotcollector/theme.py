@@ -12,6 +12,7 @@ THEMES = {
         "text_primary": "#0F172A",
         "text_secondary": "#475569",
         "text_muted": "#64748B",
+        "focus_neutral": "#64748B",
         "accent": "#4F46E5",
         "accent_soft": "#EEF2FF",
         "hover_bg": "#F1F5F9",
@@ -29,6 +30,7 @@ THEMES = {
         "text_primary": "#F1F5F9",
         "text_secondary": "#CBD5E1",
         "text_muted": "#94A3B8",
+        "focus_neutral": "#64748B",
         "accent": "#818CF8",
         "accent_soft": "#1E1B4B",
         "hover_bg": "#1E293B",
@@ -50,7 +52,6 @@ SVG_PATHS = {
     "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
     "sidebar": '<rect x="3" y="3" width="18" height="18" rx="2.5"/><line x1="15" y1="3" x2="15" y2="21"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
-    "crosshair": '<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/>',
 }
 
 def make_svg_pixmap(name, color, size=16):
@@ -149,11 +150,6 @@ def build_stylesheet(theme_name):
             background: transparent;
             border: 1px solid transparent;
         }}
-        QFrame#CoordPill {{
-            background: {t["surface_subtle"]};
-            border: 1px solid {t["border"]};
-            border-radius: 11px;
-        }}
         QLabel#CoordText {{
             color: {t["text_secondary"]};
             background: transparent;
@@ -219,20 +215,41 @@ def build_stylesheet(theme_name):
         QPushButton#SegmentButton:focus {{
             border: 1px solid {t["accent"]};
         }}
+        QToolButton#SidebarToggleButton {{
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: 5px;
+            color: {t["text_muted"]};
+            font-size: 11px;
+            font-weight: 500;
+            padding: 2px 6px;
+        }}
+        QToolButton#SidebarToggleButton:hover {{
+            background: {t["hover_bg"]};
+            color: {t["text_primary"]};
+        }}
+        QToolButton#SidebarToggleButton:focus {{
+            border: 1px solid {t["focus_neutral"]};
+            color: {t["text_primary"]};
+        }}
+        QToolButton#SidebarToggleButton:pressed {{
+            background: {t["card_bg"]};
+            color: {t["text_primary"]};
+        }}
         QFrame#SidebarDivider {{
             background: {t["border"]};
             border: none;
         }}
         QTreeWidget#PlotTree {{
-            background: transparent;
-            border: 1px solid transparent;
+            background: {t["surface_subtle"]};
+            border: 1px solid {t["border"]};
             border-radius: 8px;
             outline: none;
             font-size: 12.5px;
             show-decoration-selected: 0;
         }}
         QTreeWidget#PlotTree:focus {{
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["focus_neutral"]};
         }}
         QTreeWidget#PlotTree::item {{
             border: none;
