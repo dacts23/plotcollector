@@ -1,7 +1,7 @@
 from setuptools import find_packages, setup
 from os import path
 
-VERSION = '1.2.1'
+VERSION = '1.3.0'
 DESCRIPTION = 'Matplotlib figure viewer GUI'
 this_directory = path.abspath(path.dirname(__file__))
 with open(path.join(this_directory, 'README.md'), encoding='utf-8') as f:

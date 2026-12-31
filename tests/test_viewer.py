@@ -680,6 +680,76 @@ def test_sidebar_can_be_resized_by_dragging_separator(qapp):
     assert sidebar.width() == before + 60
 
 
+def test_sidebar_drag_defers_canvas_redraw_until_release(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+    draws = []
+    original_draw = canvas.draw
+    canvas.draw = lambda *args, **kwargs: (
+        draws.append(1),
+        original_draw(*args, **kwargs),
+    )[1]
+    handle = viewer._separator
+    start = handle.rect().center()
+    end = start - QtCore.QPoint(30, 0)
+
+    QtTest.QTest.mousePress(
+        handle, QtCore.Qt.MouseButton.LeftButton, pos=start
+    )
+    QtTest.QTest.mouseMove(handle, pos=end)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._RESIZE_DEBOUNCE_MS + 60)
+    qapp.processEvents()
+    assert draws == []
+
+    QtTest.QTest.mouseRelease(
+        handle, QtCore.Qt.MouseButton.LeftButton, pos=end
+    )
+    QtTest.QTest.qWait(10)
+    qapp.processEvents()
+    assert len(draws) == 1
+
+
+def test_hiding_sidebar_mid_drag_releases_resize_hold(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+    draws = []
+    original_draw = canvas.draw
+    canvas.draw = lambda *args, **kwargs: (
+        draws.append(1),
+        original_draw(*args, **kwargs),
+    )[1]
+    handle = viewer._separator
+    start = handle.rect().center()
+    end = start - QtCore.QPoint(30, 0)
+
+    QtTest.QTest.mousePress(
+        handle, QtCore.Qt.MouseButton.LeftButton, pos=start
+    )
+    QtTest.QTest.mouseMove(handle, pos=end)
+    qapp.processEvents()
+    viewer._toggle_sidebar()
+    qapp.processEvents()
+
+    assert viewer._resize_held is False
+    viewer.resize(1200, 760)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._RESIZE_DEBOUNCE_MS + 40)
+    qapp.processEvents()
+    assert draws
+    assert canvas._resize_snapshot is None
+    viewer.close()
+    qapp.processEvents()
+
+
 def test_figures_with_group_are_grouped_as_collapsible_items(qapp):
     figures = collect_figures(
         {"title": "A1", "group": "Alpha"},
@@ -1064,6 +1134,208 @@ def test_rapid_resizing_debounces_expensive_canvas_draws(qapp):
     qapp.processEvents()
     assert len(draws) == 1
     assert canvas._resize_snapshot is None
+
+
+def test_canvas_repaints_without_recopying_the_renderer_buffer(qapp, monkeypatch):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+    expected = canvas.grab().toImage()
+
+    def fail_copy(*args, **kwargs):
+        raise AssertionError("paint copied the renderer buffer")
+
+    monkeypatch.setattr(canvas, "copy_from_bbox", fail_copy)
+
+    assert canvas.grab().toImage() == expected
+
+
+def test_canvas_paint_runs_matplotlib_overlay_callback(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    canvas.draw()
+    qapp.processEvents()
+    overlay = QtGui.QColor("#123456")
+    canvas._draw_rect_callback = lambda painter: painter.fillRect(
+        QtCore.QRect(10, 10, 20, 20), overlay
+    )
+
+    assert canvas.grab().toImage().pixelColor(15, 15).name() == "#123456"
+
+
+def test_transparent_figure_paints_over_the_normal_canvas_background(qapp):
+    transparent = plt.figure()
+    transparent.patch.set_alpha(0)
+    opaque = plt.figure()
+    viewer = pc._Viewer(pc._take_figures())
+    viewer.show()
+    qapp.processEvents()
+    transparent_canvas = viewer._pages[0].canvas
+    transparent_canvas.draw()
+    qapp.processEvents()
+    transparent_color = (
+        transparent_canvas.grab().toImage().pixelColor(5, 5).name()
+    )
+
+    select(viewer, 1)
+    qapp.processEvents()
+    opaque_canvas = viewer._pages[1].canvas
+    opaque_canvas.draw()
+    qapp.processEvents()
+    opaque_color = opaque_canvas.grab().toImage().pixelColor(5, 5).name()
+
+    assert transparent_color == opaque_color
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_resize_preview_uses_fast_pixel_scaling(qapp):
+    viewer = pc._Viewer(make_collected_figures("First"))
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._pages[0].canvas
+    snapshot = QtGui.QImage(64, 64, QtGui.QImage.Format.Format_RGBA8888)
+    painter = QtGui.QPainter(snapshot)
+    for y in range(64):
+        for x in range(64):
+            color = QtGui.QColor("#ffffff" if (x + y) % 2 else "#000000")
+            painter.fillRect(x, y, 1, 1, color)
+    painter.end()
+    canvas._resize_snapshot = snapshot
+
+    image = canvas.grab().toImage()
+    colors = {
+        image.pixelColor(x, y).name()
+        for x in range(20, image.width() - 20, 13)
+        for y in range(20, image.height() - 20, 13)
+    }
+
+    assert colors <= {"#000000", "#ffffff"}
+
+
+def test_next_visible_plot_prefetches_during_idle(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second", "Third"))
+    viewer.show()
+    qapp.processEvents()
+    assert list(viewer._pages) == [0]
+
+    select(viewer, 1)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+
+    assert set(viewer._pages) == {0, 1, 2}
+    prefetched = viewer._pages[2]
+    assert not prefetched.isVisible()
+    assert hasattr(prefetched.canvas, "renderer")
+    draws = []
+    original_draw = prefetched.canvas.draw
+    prefetched.canvas.draw = lambda *args, **kwargs: (
+        draws.append(1),
+        original_draw(*args, **kwargs),
+    )[1]
+
+    select(viewer, 2)
+    qapp.processEvents()
+
+    assert draws == []
+    assert prefetched.isVisible()
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_prefetch_follows_visible_group_order(qapp):
+    figures = collect_figures(
+        {"title": "A1", "group": "Alpha"},
+        {"title": "B1", "group": "Beta"},
+        {"title": "A2", "group": "Alpha"},
+    )
+    viewer = pc._Viewer(figures)
+    viewer.show()
+    qapp.processEvents()
+    for index in range(viewer._tree.topLevelItemCount()):
+        viewer._tree.topLevelItem(index).setExpanded(True)
+
+    select(viewer, 2)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+
+    assert 1 in viewer._pages
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_prefetch_moves_backward_after_backward_switch(qapp):
+    viewer = pc._Viewer(
+        make_collected_figures("One", "Two", "Three", "Four", "Five")
+    )
+    viewer.show()
+    qapp.processEvents()
+
+    select(viewer, 3)
+    select(viewer, 2)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+
+    assert 1 in viewer._pages
+    assert 4 not in viewer._pages
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_closing_cancels_pending_prefetch(qapp):
+    viewer = pc._Viewer(make_collected_figures("First", "Second", "Third"))
+    viewer.show()
+    qapp.processEvents()
+    select(viewer, 1)
+    qapp.processEvents()
+
+    viewer.close()
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+
+    assert viewer._prefetch_timer.isActive() is False
+    assert viewer._pages == {}
+
+
+def test_prefetch_replaces_only_the_unused_prefetched_page(qapp):
+    viewer = pc._Viewer(
+        make_collected_figures("Zero", "One", "Two", "Three", "Four", "Five")
+    )
+    viewer.show()
+    qapp.processEvents()
+
+    select(viewer, 2)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+    assert 3 in viewer._pages
+
+    select(viewer, 4)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+    assert 5 in viewer._pages
+    assert 3 not in viewer._pages
+
+    select(viewer, 5)
+    select(viewer, 2)
+    qapp.processEvents()
+    QtTest.QTest.qWait(pc._PREFETCH_DELAY_MS + 80)
+    qapp.processEvents()
+    assert 1 in viewer._pages
+    assert 4 in viewer._pages
+    assert 5 in viewer._pages
+    viewer.close()
+    qapp.processEvents()
 
 
 def test_resize_to_same_size_skips_redraw(qapp):

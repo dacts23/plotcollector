@@ -110,6 +110,7 @@ _TOOLBAR_ACTION_KEYS = (
     "save_figure",
 )
 _RESIZE_DEBOUNCE_MS = 50
+_PREFETCH_DELAY_MS = 120
 
 
 def _text(value):
@@ -174,6 +175,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._focus_color = focus_color
         self._committed_key = None
         self._resize_snapshot = None
+        self._resize_held = False
         self._resize_timer = QtCore.QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._commit_resize)
@@ -188,7 +190,11 @@ class _FigureCanvas(FigureCanvasQTAgg):
         buf = self.buffer_rgba()
         h, w = buf.shape[:2]
         img = QtGui.QImage(
-            bytes(buf), w, h, w * 4, QtGui.QImage.Format.Format_RGBA8888
+            memoryview(buf),
+            w,
+            h,
+            buf.strides[0],
+            QtGui.QImage.Format.Format_RGBA8888,
         ).copy()
         img.setDevicePixelRatio(self.device_pixel_ratio)
         self._resize_snapshot = img
@@ -225,8 +231,16 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._capture_snapshot()
         self._draw_pending = False
         QtWidgets.QWidget.resizeEvent(self, event)
-        self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
+        if not self._resize_held:
+            self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
         self.update()
+
+    def set_resize_held(self, held):
+        self._resize_held = held
+        if held:
+            self._resize_timer.stop()
+        elif self._resize_snapshot is not None:
+            self._commit_resize()
 
     def _commit_resize(self):
         self._resize_timer.stop()
@@ -252,6 +266,16 @@ class _FigureCanvas(FigureCanvasQTAgg):
         if key is not None and key != self._committed_key:
             self._commit_resize()
 
+    def prefetch(self, size):
+        if self.figure is None or self.isVisible():
+            return
+        key = self._size_key(size)
+        if key is None or key == self._committed_key:
+            return
+        self.setGeometry(0, 0, size.width(), size.height())
+        self._committed_key = key
+        super().resizeEvent(QtGui.QResizeEvent(size, size))
+
     def flush_resize(self):
         if self._resize_timer.isActive() or self._resize_snapshot is not None:
             self._commit_resize()
@@ -259,6 +283,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
     def stop_pending_work(self):
         self._resize_timer.stop()
         self._resize_snapshot = None
+        self._resize_held = False
         self._draw_pending = False
 
     def focusInEvent(self, event):
@@ -273,12 +298,29 @@ class _FigureCanvas(FigureCanvasQTAgg):
         if self._resize_snapshot is not None:
             painter = QtGui.QPainter(self)
             try:
-                painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+                painter.eraseRect(event.rect())
                 painter.drawImage(self.rect(), self._resize_snapshot)
             finally:
                 painter.end()
         else:
-            super().paintEvent(event)
+            self._draw_idle()
+            if self.figure is not None and hasattr(self, "renderer"):
+                buf = self.buffer_rgba()
+                image = QtGui.QImage(
+                    memoryview(buf),
+                    buf.shape[1],
+                    buf.shape[0],
+                    buf.strides[0],
+                    QtGui.QImage.Format.Format_RGBA8888,
+                )
+                image.setDevicePixelRatio(self.device_pixel_ratio)
+                painter = QtGui.QPainter(self)
+                try:
+                    painter.eraseRect(event.rect())
+                    painter.drawImage(QtCore.QPoint(0, 0), image)
+                    self._draw_rect_callback(painter)
+                finally:
+                    painter.end()
         if self.hasFocus():
             painter = QtGui.QPainter(self)
             painter.setPen(QtGui.QPen(self._focus_color, 2))
@@ -614,12 +656,23 @@ class _SidebarHandle(QtWidgets.QWidget):
     line_width = 1
     step = 16
 
-    def __init__(self, line_color, focus_color, on_drag, on_reset, parent=None):
+    def __init__(
+        self,
+        line_color,
+        focus_color,
+        on_drag,
+        on_reset,
+        parent=None,
+        on_drag_start=None,
+        on_drag_end=None,
+    ):
         super().__init__(parent)
         self._line_color = line_color
         self._focus_color = focus_color
         self._on_drag = on_drag
         self._on_reset = on_reset
+        self._on_drag_start = on_drag_start
+        self._on_drag_end = on_drag_end
         self._drag_x = None
         self._hovered = False
         self.setFixedWidth(24)
@@ -664,6 +717,8 @@ class _SidebarHandle(QtWidgets.QWidget):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             self.setFocus()
             self._drag_x = _global_x(event)
+            if self._on_drag_start is not None:
+                self._on_drag_start()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -679,10 +734,21 @@ class _SidebarHandle(QtWidgets.QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self._drag_x = None
+            self._finish_drag()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def _finish_drag(self):
+        if self._drag_x is None:
+            return
+        self._drag_x = None
+        if self._on_drag_end is not None:
+            self._on_drag_end()
+
+    def hideEvent(self, event):
+        self._finish_drag()
+        super().hideEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
@@ -708,6 +774,12 @@ class _Viewer(QtWidgets.QMainWindow):
 
     def __init__(self, figures):
         super().__init__()
+        self._prefetch_timer = QtCore.QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.timeout.connect(self._prefetch_neighbor)
+        self._current_index = None
+        self._previous_row = None
+        self._prefetched_row = None
         self.setWindowTitle("Plotcollector")
         self.resize(1380, 820)
         self._theme = "light"
@@ -718,6 +790,7 @@ class _Viewer(QtWidgets.QMainWindow):
         self._plot_items = {}
         self._groups = {}
         self._sidebar_visible = True
+        self._resize_held = False
 
         central = QtWidgets.QWidget()
         central.setObjectName("AppRoot")
@@ -741,6 +814,8 @@ class _Viewer(QtWidgets.QMainWindow):
             self._resize_sidebar,
             self._reset_sidebar,
             self._body,
+            on_drag_start=self._begin_sidebar_drag,
+            on_drag_end=self._end_sidebar_drag,
         )
         self._set_sidebar_width(_SIDEBAR_DEFAULT_WIDTH)
 
@@ -1066,7 +1141,20 @@ class _Viewer(QtWidgets.QMainWindow):
     def _resize_sidebar(self, delta):
         maximum = self._max_sidebar_width()
         width = max(_SIDEBAR_MIN_WIDTH, min(self._sidebar.width() - delta, maximum))
-        self._set_sidebar_width(width)
+        if width != self._sidebar.width():
+            self._set_sidebar_width(width)
+
+    def _begin_sidebar_drag(self):
+        self._prefetch_timer.stop()
+        self._resize_held = True
+        for page in self._pages.values():
+            page.canvas.set_resize_held(True)
+
+    def _end_sidebar_drag(self):
+        self._resize_held = False
+        for page in self._pages.values():
+            page.canvas.set_resize_held(False)
+        self._schedule_prefetch()
 
     def _reset_sidebar(self):
         self._set_sidebar_width(
@@ -1092,6 +1180,20 @@ class _Viewer(QtWidgets.QMainWindow):
     def _show(self, row):
         if not 0 <= row < len(self._figures):
             return
+        if row == self._prefetched_row:
+            self._prefetched_row = None
+        page = self._page_for(row)
+        if self._current_index is not None and self._current_index != row:
+            self._previous_row = self._current_index
+        self._current_index = row
+        self._current_page = page
+        page.set_focus_color(self._theme_colors["accent"])
+        self._stack.set_current(page)
+        self._coord_lbl.setText("(x, y) = — , —")
+        self._sync_toolbar_state()
+        self._schedule_prefetch()
+
+    def _page_for(self, row):
         page = self._pages.get(row)
         if page is None:
             page = _FigurePage(
@@ -1102,12 +1204,67 @@ class _Viewer(QtWidgets.QMainWindow):
                 parent=self._stack,
             )
             self._pages[row] = page
+            if self._resize_held:
+                page.canvas.set_resize_held(True)
+        return page
 
-        self._current_page = page
-        page.set_focus_color(self._theme_colors["accent"])
-        self._stack.set_current(page)
-        self._coord_lbl.setText("(x, y) = — , —")
-        self._sync_toolbar_state()
+    def _visible_plot_indices(self):
+        rows = []
+        for index in range(self._tree.topLevelItemCount()):
+            item = self._tree.topLevelItem(index)
+            if item.isHidden():
+                continue
+            if item.data(0, _ROLE_IS_GROUP):
+                if not item.isExpanded():
+                    continue
+                children = (item.child(i) for i in range(item.childCount()))
+                for child in children:
+                    if child.isHidden():
+                        continue
+                    row = child.data(0, QtCore.Qt.ItemDataRole.UserRole)
+                    if row is not None:
+                        rows.append(row)
+            else:
+                row = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+                if row is not None:
+                    rows.append(row)
+        return rows
+
+    def _schedule_prefetch(self):
+        if self._previous_row is None or len(self._figures) < 2:
+            self._prefetch_timer.stop()
+            return
+        self._prefetch_timer.start(_PREFETCH_DELAY_MS)
+
+    def _prefetch_neighbor(self):
+        current = self._current_index
+        if current is None or not self.isVisible() or self.isMinimized():
+            return
+        visible = self._visible_plot_indices()
+        if current not in visible:
+            return
+        position = visible.index(current)
+        step = 1
+        if self._previous_row in visible:
+            if position < visible.index(self._previous_row):
+                step = -1
+        elif self._previous_row is not None and current < self._previous_row:
+            step = -1
+        target_position = position + step
+        if not 0 <= target_position < len(visible):
+            return
+        row = visible[target_position]
+        if row in self._pages:
+            return
+        if self._prefetched_row is not None:
+            old = self._pages.pop(self._prefetched_row, None)
+            if old is not None:
+                old.release()
+        page = self._page_for(row)
+        self._prefetched_row = row
+        rect = self._stack.rect()
+        page.setGeometry(rect)
+        page.canvas.prefetch(rect.size())
 
     def _call_mpl(self, method_name):
         if self._current_page is None:
@@ -1213,6 +1370,11 @@ class _Viewer(QtWidgets.QMainWindow):
             self._sync_toolbar_button(watched)
         return super().eventFilter(watched, event)
 
+    def resizeEvent(self, event):
+        self._prefetch_timer.stop()
+        super().resizeEvent(event)
+        self._schedule_prefetch()
+
     def _position_separator(self):
         if not self._sidebar_visible:
             self._separator.hide()
@@ -1236,7 +1398,12 @@ class _Viewer(QtWidgets.QMainWindow):
             item.setToolTip(0, label)
 
     def _release(self):
+        self._prefetch_timer.stop()
         self._current_page = None
+        self._current_index = None
+        self._previous_row = None
+        self._prefetched_row = None
+        self._resize_held = False
         self._stack.set_current(None)
         for page in self._pages.values():
             page.release()
