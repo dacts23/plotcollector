@@ -378,7 +378,10 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self.magnifier.deactivate()
         pos = QtCore.QPointF(event.pos())
         menu = self.tool_controller.build_context_menu(pos, parent=self)
-        menu.exec(event.globalPos())
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
         event.accept()
 
     def wheelEvent(self, event):

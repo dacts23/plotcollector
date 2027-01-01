@@ -6,10 +6,12 @@ import math
 
 import numpy as np
 import matplotlib.colors as mcolors
+from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.backends.qt_compat import QtCore, QtGui
 from matplotlib.text import Text
+from matplotlib.transforms import IdentityTransform
 
-from .spatial import ScaleTransform, plot_is_dark
+from .spatial import ScaleTransform, plot_is_dark, scale_to_data
 
 LINESTYLES = ("-", "--", ":", "-.")
 MARKERS = ("o", "s", "^", "D", "x", "+", ".", "None")
@@ -85,18 +87,36 @@ def format_measurement_text(
     return f"{prefix}{d_str}\n{' ' * len(prefix)}{p_str}" if pct is not None else f"{prefix}{d_str}"
 
 
+_MATH_PROBE_RENDERER: RendererAgg | None = None
+
+
+def safe_parse_math(text: str, figure=None) -> bool:
+    if "$" not in text:
+        return True
+    global _MATH_PROBE_RENDERER
+    if _MATH_PROBE_RENDERER is None:
+        _MATH_PROBE_RENDERER = RendererAgg(8, 8, 72)
+    probe = Text(0, 0, text, parse_math=True)
+    if figure is not None:
+        probe.set_figure(figure)
+    probe.set_transform(IdentityTransform())
+    try:
+        probe.get_window_extent(renderer=_MATH_PROBE_RENDERER)
+        return True
+    except ValueError:
+        return False
+
+
 def qt_to_data(ax, x_qt: float, y_qt: float, canvas_h: float, dpr: float) -> tuple[float, float] | None:
     st = ScaleTransform.from_axes(ax, canvas_h, dpr)
     if st is None:
         return None
     sx = (x_qt - st.bx) / st.sx
     sy = (y_qt - st.by) / st.sy
-    if ax.get_xscale() == "linear" and ax.get_yscale() == "linear":
-        return float(sx), float(sy)
-    pt = ax.transScale.inverted().transform([[sx, sy]])[0]
-    if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+    xd, yd = scale_to_data(ax, sx, sy)
+    if not (math.isfinite(xd) and math.isfinite(yd)):
         return None
-    return float(pt[0]), float(pt[1])
+    return xd, yd
 
 
 def data_to_qt(ax, x_data: float, y_data: float, canvas_h: float, dpr: float) -> tuple[float, float] | None:
@@ -127,7 +147,7 @@ def default_markup_color(ax) -> str:
     return "#F59E0B" if plot_is_dark(ax.figure, (ax,)) else "#E11D48"
 
 
-def build_label_bbox(ax, alpha: float, outline: bool = True, shape: str = "rounded", linewidth: float = 0.5):
+def build_label_bbox(ax, alpha: float, outline: bool = False, shape: str = "rounded", linewidth: float = 0.5):
     is_dark = plot_is_dark(ax.figure, (ax,))
     return {
         "boxstyle": _BOXSTYLE_MAP.get(shape, _BOXSTYLE_MAP["rounded"]),
@@ -338,16 +358,18 @@ class HLineElement(MarkupElement):
             line._pc_markup = True
             self.artists.append(line)
             if self.show_label:
+                label = self.formatted_label()
                 txt = self.axes.text(
                     0.99,
                     self.y,
-                    self.formatted_label(),
+                    label,
                     transform=self.axes.get_yaxis_transform(),
                     ha="right",
                     va="bottom",
                     color=self.color,
                     fontsize=8.5,
                     alpha=self.alpha,
+                    parse_math=safe_parse_math(label, self.axes.figure),
                     zorder=DEFAULT_MARKUP_ZORDER + 0.1,
                 )
                 self.artists.append(txt)
@@ -427,16 +449,18 @@ class VLineElement(MarkupElement):
             line._pc_markup = True
             self.artists.append(line)
             if self.show_label:
+                label = self.formatted_label()
                 txt = self.axes.text(
                     self.x,
                     0.99,
-                    self.formatted_label(),
+                    label,
                     transform=self.axes.get_xaxis_transform(),
                     ha="left",
                     va="top",
                     color=self.color,
                     fontsize=8.5,
                     alpha=self.alpha,
+                    parse_math=safe_parse_math(label, self.axes.figure),
                     zorder=DEFAULT_MARKUP_ZORDER + 0.1,
                 )
                 self.artists.append(txt)
@@ -761,7 +785,7 @@ class CalloutElement(MarkupElement):
         fontsize: float = 9.5,
         color: str | None = None,
         box_visible: bool = True,
-        box_outline: bool = True,
+        box_outline: bool = False,
         box_shape: str = "rounded",
         box_linewidth: float = 0.5,
         arrowstyle: str = "->",
@@ -832,8 +856,9 @@ class CalloutElement(MarkupElement):
                 "linewidth": self.linewidth,
             }
         )
+        text = self.formatted_text()
         ann = self.axes.annotate(
-            self.formatted_text(),
+            text,
             xy=self.anchor,
             xytext=self.text_pos,
             xycoords="data",
@@ -843,6 +868,7 @@ class CalloutElement(MarkupElement):
             alpha=self.alpha,
             bbox=bbox,
             arrowprops=arrowprops,
+            parse_math=safe_parse_math(text, self.axes.figure),
             zorder=DEFAULT_MARKUP_ZORDER,
         )
         self.artists.append(ann)
@@ -932,7 +958,7 @@ class TextElement(MarkupElement):
         fontsize: float = 10.0,
         color: str | None = None,
         box_visible: bool = True,
-        box_outline: bool = True,
+        box_outline: bool = False,
         box_shape: str = "rounded",
         box_linewidth: float = 0.5,
         alpha: float = 1.0,
@@ -974,6 +1000,7 @@ class TextElement(MarkupElement):
             fontsize=self.fontsize,
             alpha=self.alpha,
             bbox=bbox,
+            parse_math=safe_parse_math(self.text, self.axes.figure),
             zorder=DEFAULT_MARKUP_ZORDER,
         )
         self.artists.append(txt)
@@ -1026,8 +1053,8 @@ class MeasurementElement(MarkupElement):
         decimals: int = 3,
         pct_decimals: int = 2,
         display_mode: str = "both",
-        box_visible: bool = False,
-        box_outline: bool = True,
+        box_visible: bool = True,
+        box_outline: bool = False,
         box_shape: str = "rounded",
         box_linewidth: float = 0.5,
         label_text: str = "",
@@ -1187,8 +1214,9 @@ class MeasurementElement(MarkupElement):
                 if self.box_visible
                 else None
             )
+            text = self.formatted_text()
             lbl = self.axes.annotate(
-                self.formatted_text(),
+                text,
                 xy=label_pos,
                 xycoords="data",
                 xytext=offset,
@@ -1201,6 +1229,7 @@ class MeasurementElement(MarkupElement):
                 fontsize=self.fontsize,
                 alpha=self.alpha,
                 bbox=bbox,
+                parse_math=safe_parse_math(text, self.axes.figure),
                 zorder=DEFAULT_MARKUP_ZORDER + 0.1,
             )
             self.artists.append(lbl)
@@ -1273,6 +1302,7 @@ class MarkupStore:
 
     def add(self, elem: MarkupElement):
         self.elements.append(elem)
+        self._push_undo("add", elem)
         self._notify()
 
     def remove(self, elem: MarkupElement):
@@ -1303,6 +1333,12 @@ class MarkupStore:
                 if elem not in self.elements:
                     self.elements.insert(min(idx, len(self.elements)), elem)
                 elem.apply()
+            self._notify()
+            return True
+        if kind == "add":
+            if payload in self.elements:
+                self.elements.remove(payload)
+            payload.remove()
             self._notify()
             return True
         if kind == "edit":

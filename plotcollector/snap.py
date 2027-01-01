@@ -6,7 +6,14 @@ import math
 import numpy as np
 from matplotlib.collections import PathCollection
 
-from .spatial import NO_LINE_STYLES, NO_MARKERS, ScaleTransform, axes_at_point
+from .spatial import (
+    NO_LINE_STYLES,
+    NO_MARKERS,
+    ScaleTransform,
+    axes_at_point,
+    dynamic_line_qt_points,
+    scale_to_data as _scale_to_data,
+)
 
 SNAP_MODES = ("ALL", "LINE", "SCATTER", "OFF")
 SNAP_RADIUS_PX = 12.0
@@ -108,32 +115,12 @@ def cycle_snap_mode(current: str, step: int = 1) -> str:
     return SNAP_MODES[(idx + step) % len(SNAP_MODES)]
 
 
-def _scale_to_data(ax, sx: float, sy: float) -> tuple[float, float]:
-    if ax.get_xscale() == "linear" and ax.get_yscale() == "linear":
-        return float(sx), float(sy)
-    pt = ax.transScale.inverted().transform([[sx, sy]])[0]
-    return float(pt[0]), float(pt[1])
-
-
 def _extract_dynamic_line_segments_qt(line, ax, canvas_h: float, dpr: float, cx: float, cy: float, r: float):
     has_real_vertices = line.get_transform() == ax.transData
-    try:
-        if line.get_drawstyle() not in ("default", None):
-            verts = np.asarray(line.get_path().vertices, dtype=np.float64)
-            disp = line.get_transform().transform(verts)
-        else:
-            xy = np.asarray(line.get_xydata(), dtype=np.float64)
-            if xy.ndim != 2 or xy.shape[0] < 2:
-                return _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, has_real_vertices
-            disp = line.get_transform().transform(xy)
-    except Exception:
+    pts = dynamic_line_qt_points(line, canvas_h, dpr)
+    if pts is None:
         return _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, has_real_vertices
-
-    if disp.ndim != 2 or disp.shape[0] < 2:
-        return _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, has_real_vertices
-
-    qx = disp[:, 0] / dpr
-    qy = canvas_h - disp[:, 1] / dpr
+    qx, qy = pts
     finite = np.isfinite(qx) & np.isfinite(qy)
     valid = finite[:-1] & finite[1:]
     if not np.any(valid):

@@ -13,6 +13,7 @@ from .spatial import (
     NO_MARKERS,
     ScaleTransform,
     axes_at_point,
+    dynamic_line_qt_points,
     extract_artist_rgba,
     has_non_vector_artists,
     plot_is_dark,
@@ -347,22 +348,10 @@ class MagnifierOverlay(QtCore.QObject):
         cy: float,
         zoom: float,
     ):
-        try:
-            if line.get_drawstyle() not in ("default", None):
-                path = line.get_path()
-                verts = np.asarray(path.vertices, dtype=np.float64)
-                disp = line.get_transform().transform(verts)
-            else:
-                xy = np.asarray(line.get_xydata(), dtype=np.float64)
-                if xy.ndim != 2 or xy.shape[0] < 2:
-                    return
-                disp = line.get_transform().transform(xy)
-        except Exception:
+        pts = dynamic_line_qt_points(line, canvas_height, dpr)
+        if pts is None:
             return
-        if disp.ndim != 2 or disp.shape[0] < 2:
-            return
-        xq = disp[:, 0] / dpr
-        yq = canvas_height - disp[:, 1] / dpr
+        xq, yq = pts
         mx = cx + (xq - cx) * zoom
         my = cy + (yq - cy) * zoom
         finite = np.isfinite(mx) & np.isfinite(my)

@@ -32,6 +32,47 @@ def qt_pen_style(linestyle) -> QtCore.Qt.PenStyle:
         return _PEN_STYLE_MAP.get(linestyle, QtCore.Qt.PenStyle.SolidLine)
     return QtCore.Qt.PenStyle.SolidLine
 
+
+def scale_to_data(ax, sx: float, sy: float) -> tuple[float, float]:
+    if ax.get_xscale() == "linear" and ax.get_yscale() == "linear":
+        return float(sx), float(sy)
+    pt = ax.transScale.inverted().transform([[sx, sy]])[0]
+    return float(pt[0]), float(pt[1])
+
+
+def dynamic_line_qt_points(
+    line, canvas_height: float, dpr: float
+) -> tuple[np.ndarray, np.ndarray] | None:
+    try:
+        if line.get_drawstyle() not in ("default", None):
+            disp = line.get_transform().transform(
+                np.asarray(line.get_path().vertices, dtype=np.float64)
+            )
+        else:
+            xy = np.asarray(line.get_xydata(), dtype=np.float64)
+            if xy.ndim != 2 or xy.shape[0] < 2:
+                return None
+            disp = line.get_transform().transform(xy)
+    except Exception:
+        return None
+    if disp.ndim != 2 or disp.shape[0] < 2:
+        return None
+    return disp[:, 0] / dpr, canvas_height - disp[:, 1] / dpr
+
+
+_SCALE_PROBE = np.array([[0.25, 0.25], [2.0, 2.0], [10.0, 10.0]], dtype=np.float64)
+
+
+def _scale_key(ax, xscale: str, yscale: str):
+    if xscale == "linear" and yscale == "linear":
+        return (xscale, yscale)
+    try:
+        mapped = np.asarray(ax.transScale.transform(_SCALE_PROBE), dtype=np.float64)
+        probe = tuple(float(v) if math.isfinite(v) else None for v in mapped.ravel())
+    except Exception:
+        probe = ()
+    return (xscale, yscale, probe)
+
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 _EMPTY_I64 = np.empty(0, dtype=np.int64)
 
@@ -657,7 +698,7 @@ class AxesSpatialCache:
             )
         return self._executor
 
-    def _submit(self, slot, pending_key, xscale, yscale, fingerprint, artist_ref, builder):
+    def _submit(self, slot, pending_key, scale_key, fingerprint, artist_ref, builder):
         with self._lock:
             if self._released:
                 return
@@ -675,7 +716,7 @@ class AxesSpatialCache:
             with self._lock:
                 self._pending.discard(pending_key)
                 if not self._released and index is not None:
-                    self._cache[slot] = (artist_ref, xscale, yscale, fingerprint, index)
+                    self._cache[slot] = (artist_ref, scale_key, fingerprint, index)
                     notify = True
             if notify and self._on_ready is not None:
                 self._on_ready()
@@ -697,18 +738,18 @@ class AxesSpatialCache:
     def _get_or_build(self, kind: str, artist, ax, n: int, fingerprint, extract_xy_fn, build_fn):
         xscale = ax.get_xscale()
         yscale = ax.get_yscale()
+        scale_key = _scale_key(ax, xscale, yscale)
         slot = (kind, id(artist))
-        pending_key = (kind, id(artist), xscale, yscale, fingerprint)
+        pending_key = (kind, id(artist), scale_key, fingerprint)
         with self._lock:
             entry = self._cache.get(slot)
             if (
                 entry is not None
                 and entry[0]() is artist
-                and entry[1] == xscale
-                and entry[2] == yscale
-                and entry[3] == fingerprint
+                and entry[1] == scale_key
+                and entry[2] == fingerprint
             ):
-                return entry[4], False
+                return entry[3], False
             if pending_key in self._pending:
                 return None, True
 
@@ -719,22 +760,20 @@ class AxesSpatialCache:
             index = build_fn(sx, sy)
             with self._lock:
                 if not self._released:
-                    self._cache[slot] = (artist_ref, xscale, yscale, fingerprint, index)
+                    self._cache[slot] = (artist_ref, scale_key, fingerprint, index)
             return index, False
 
-        x_copy = np.array(x, dtype=np.float64, copy=True)
-        y_copy = np.array(y, dtype=np.float64, copy=True)
-        is_linear = xscale == "linear" and yscale == "linear"
-        trans_scale = None if is_linear else ax.transScale
+        # Transform non-linear coordinates on the main thread so workers never touch ax.transScale.
+        if xscale == "linear" and yscale == "linear":
+            tx = np.array(x, dtype=np.float64, copy=True)
+            ty = np.array(y, dtype=np.float64, copy=True)
+        else:
+            tx, ty = self._transform_to_scale(ax, x, y, xscale, yscale)
 
         def _build():
-            if is_linear:
-                return build_fn(x_copy, y_copy)
-            xy = np.column_stack((x_copy, y_copy))
-            txy = np.asarray(trans_scale.transform(xy), dtype=np.float64)
-            return build_fn(txy[:, 0], txy[:, 1])
+            return build_fn(tx, ty)
 
-        self._submit(slot, pending_key, xscale, yscale, fingerprint, artist_ref, _build)
+        self._submit(slot, pending_key, scale_key, fingerprint, artist_ref, _build)
         return None, True
 
     def get_line_index(self, ax, line) -> tuple[LineIndex | None, bool]:

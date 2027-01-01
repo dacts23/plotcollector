@@ -76,9 +76,11 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     assert m.orientation == "vertical"
     assert m.delta() == pytest.approx(1.0, abs=1e-5)
     assert m.pct_delta() == pytest.approx(25.0, abs=1e-3)
-    assert m.box_visible is False
+    assert m.box_visible is True
+    assert m.box_outline is False
     lbl = m.artists[-1]
-    assert lbl.get_bbox_patch() is None
+    assert lbl.get_bbox_patch() is not None
+    assert lbl.get_bbox_patch().get_linewidth() == pytest.approx(0.0)
     assert lbl.get_ha() == "left"
     assert lbl.get_va() == "center"
     assert lbl._multialignment == "left"
@@ -113,6 +115,7 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     qapp.processEvents()
 
 
+
 def test_three_click_horizontal_measurement(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -138,6 +141,7 @@ def test_three_click_horizontal_measurement(qapp):
     qapp.processEvents()
 
 
+
 def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -146,9 +150,12 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     ctrl.store.add(m)
 
     dlg = ElementEditorDialog(m, parent=canvas)
-    # Default is "both" and box_visible is False
+    # Default is "both", box_visible is True, and box_outline is False
     assert dlg._display_combo.currentData() == "both"
-    assert dlg._box_shape_combo.isEnabled() is False
+    assert dlg._box_chk.isChecked() is True
+    assert dlg._outline_chk.isChecked() is False
+    assert dlg._outline_width_spin.isEnabled() is False
+    assert dlg._box_shape_combo.isEnabled() is True
     assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
 
     # Switch to Delta only
@@ -167,8 +174,8 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     dlg._pct_decimals_spin.setValue(3)
     assert m.artists[-1].get_text() == "\u0394y = +1.0\n     +25.000%"
 
-    # Enable container box and switch shape (square / rounded / pill); label stays beside bar
-    dlg._box_chk.setChecked(True)
+    # Enable box outline and switch shape (square / rounded / pill); label stays beside bar
+    dlg._outline_chk.setChecked(True)
     assert m.artists[-1].get_bbox_patch() is not None
     assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(0.5)
     assert dlg._outline_width_spin.isEnabled() is True
@@ -189,10 +196,12 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     assert m.display_mode == "both"
     assert m.decimals == 3
     assert m.pct_decimals == 2
-    assert m.box_visible is False
+    assert m.box_visible is True
+    assert m.box_outline is False
     assert m.box_shape == "rounded"
     assert m.box_linewidth == pytest.approx(0.5)
-    assert m.artists[-1].get_bbox_patch() is None
+    assert m.artists[-1].get_bbox_patch() is not None
+    assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(0.0)
     assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
 
     # Delete removes all artists
@@ -202,6 +211,7 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_measurement_reposition_move_bar_ref_study_and_esc_restore(qapp):
@@ -242,6 +252,7 @@ def test_measurement_reposition_move_bar_ref_study_and_esc_restore(qapp):
     qapp.processEvents()
 
 
+
 def test_witness_lines_non_snappable_no_autoscale_jump_and_log_scale(qapp):
     viewer, canvas, ax = _make_viewer(qapp, xlim=(0, 10), ylim=(0, 10), autoscale=True)
     xlim_before = ax.get_xlim()
@@ -277,6 +288,7 @@ def test_witness_lines_non_snappable_no_autoscale_jump_and_log_scale(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_context_menu_export_and_no_leaks(qapp, monkeypatch):
@@ -391,6 +403,7 @@ def test_measurement_preview_clipping_custom_template_and_offscreen_hit(qapp):
     qapp.processEvents()
 
 
+
 def test_measurement_axis_lock_default_and_space_unlock(qapp):
     fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
     ax.plot([0.0, 10.0], [0.0, 10.0], color="#0F172A")
@@ -454,6 +467,79 @@ def test_measurement_axis_lock_default_and_space_unlock(qapp):
     ctrl.on_left_click(_qt_pt(ax, 5.0, 9.0, canvas))
     m_h = ctrl.store.elements[-1]
     assert m_h.study[1] == pytest.approx(3.0, abs=1e-5)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_axis_lock_returns_none_when_line_index_is_pending(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    line = ax.lines[0]
+    called = False
+
+    def _boom():
+        nonlocal called
+        called = True
+        raise AssertionError("get_transform should not be called while index is pending")
+
+    monkeypatch.setattr(line, "get_transform", _boom)
+
+    class _PendingCache:
+        def get_line_index(self, _ax, _line):
+            return None, True
+
+    res = canvas.tool_overlay._intersect_line_with_axis_lock(
+        line,
+        ax,
+        "x",
+        5.0,
+        200.0,
+        200.0,
+        float(canvas.height()),
+        float(canvas.device_pixel_ratio),
+        _PendingCache(),
+    )
+    assert res is None
+    assert called is False
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_intersection_tether_uses_constrained_pos(qapp):
+    from plotcollector.snap import SnapResult
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    overlay = canvas.tool_overlay
+    overlay.activate("Test", "Tether check")
+    overlay.cursor_pos = None
+    overlay.constrained_pos = QtCore.QPointF(150.0, 150.0)
+    overlay.snap_result = SnapResult(
+        kind="intersection",
+        x_qt=160.0,
+        y_qt=150.0,
+        x_data=5.0,
+        y_data=5.0,
+        axes=ax,
+        distance_px=10.0,
+        artist=ax.lines[0],
+        second_artist=ax.lines[0],
+    )
+    drawn = []
+
+    class _SpyPainter(QtGui.QPainter):
+        def drawLine(self, line):
+            drawn.append((line.x1(), line.y1(), line.x2(), line.y2()))
+            super().drawLine(line)
+
+    img = QtGui.QImage(canvas.width(), canvas.height(), QtGui.QImage.Format.Format_RGBA8888)
+    painter = _SpyPainter(img)
+    overlay.paint(painter, canvas.figure, canvas.size(), float(canvas.device_pixel_ratio))
+    painter.end()
+
+    assert any(
+        p == pytest.approx((150.0, 150.0, 160.0, 150.0)) for p in drawn
+    )
 
     viewer.close()
     qapp.processEvents()

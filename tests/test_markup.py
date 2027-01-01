@@ -149,6 +149,7 @@ def test_place_all_seven_element_types_create_real_artists(qapp, monkeypatch):
     qapp.processEvents()
 
 
+
 def test_construction_elements_participate_in_snap_engine_and_delete_removes_them(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -182,6 +183,7 @@ def test_construction_elements_participate_in_snap_engine_and_delete_removes_the
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_hit_test_editor_decimal_places_cancel_and_delete(qapp):
@@ -246,6 +248,7 @@ def test_hit_test_editor_decimal_places_cancel_and_delete(qapp):
     qapp.processEvents()
 
 
+
 def test_reposition_and_esc_restore(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -290,6 +293,7 @@ def test_reposition_and_esc_restore(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_context_menu_pan_zoom_suppression_and_delete_key(qapp):
@@ -364,6 +368,7 @@ def test_context_menu_pan_zoom_suppression_and_delete_key(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_export_includes_committed_markup_and_close_has_no_leaks(qapp, monkeypatch):
@@ -457,6 +462,7 @@ def test_edit_mode_keeps_cursor_visible_and_disables_crosshair_snap(qapp):
     qapp.processEvents()
 
 
+
 def test_resolve_point_refreshes_snap_after_stale_hover(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -473,6 +479,7 @@ def test_resolve_point_refreshes_snap_after_stale_hover(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_offscreen_hline_and_vline_reject_hit_test_in_margin(qapp):
@@ -496,6 +503,7 @@ def test_offscreen_hline_and_vline_reject_hit_test_in_margin(qapp):
     qapp.processEvents()
 
 
+
 def test_editor_dialog_uses_grouped_sections(qapp):
     from plotcollector.elements import MeasurementElement
 
@@ -509,6 +517,7 @@ def test_editor_dialog_uses_grouped_sections(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_reposition_dims_original_restores_on_cancel_and_renders_ghosts(qapp):
@@ -574,6 +583,7 @@ def test_reposition_dims_original_restores_on_cancel_and_renders_ghosts(qapp):
     qapp.processEvents()
 
 
+
 def test_editor_tab10_swatches_update_color_and_cancel_reverts(qapp):
     from plotcollector.elements import TAB10_COLORS
 
@@ -595,6 +605,7 @@ def test_editor_tab10_swatches_update_color_and_cancel_reverts(qapp):
     qapp.processEvents()
 
 
+
 def test_multiline_text_box_outline_and_callout_no_leader_line(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     h = float(canvas.height())
@@ -609,12 +620,23 @@ def test_multiline_text_box_outline_and_callout_no_leader_line(qapp):
     assert tx.text == "Alpha\nBeta\nGamma"
     assert tx.artists[0].get_text() == "Alpha\nBeta\nGamma"
 
-    dlg_tx._outline_chk.setChecked(False)
+    # Defaults: background box enabled, outline disabled
+    assert tx.box_visible is True
     assert tx.box_outline is False
+    assert dlg_tx._box_chk.isChecked() is True
+    assert dlg_tx._outline_chk.isChecked() is False
     patch = tx.artists[0].get_bbox_patch()
     assert patch is not None
     assert patch.get_linewidth() == pytest.approx(0.0)
     assert patch.get_edgecolor()[3] == pytest.approx(0.0)
+
+    dlg_tx._outline_chk.setChecked(True)
+    assert tx.box_outline is True
+    assert tx.artists[0].get_bbox_patch().get_linewidth() == pytest.approx(0.5)
+
+    dlg_tx._outline_chk.setChecked(False)
+    assert tx.box_outline is False
+    assert tx.artists[0].get_bbox_patch().get_linewidth() == pytest.approx(0.0)
 
     dlg_tx._set("box_visible", False)
     assert tx.artists[0].get_bbox_patch() is None
@@ -623,16 +645,18 @@ def test_multiline_text_box_outline_and_callout_no_leader_line(qapp):
     # CalloutElement: multi-line template preserves newline, arrowstyle="None" drops arrow & leader hit-test
     co = CalloutElement(ax, (2.0, 2.0), (7.0, 8.0), decimals=1)
     co.apply()
+    assert co.box_visible is True
+    assert co.box_outline is False
     assert co.artists[0].arrow_patch is not None
     dlg_co = ElementEditorDialog(co, parent=canvas)
     dlg_co._text_edit.setPlainText("Pt\n({x}, {y})")
     assert co.formatted_text() == "Pt\n(2.0, 2.0)"
 
     dlg_co._set("arrowstyle", "None")
-    dlg_co._set("box_outline", False)
     canvas.draw()
     qapp.processEvents()
     assert co.artists[0].arrow_patch is None
+    assert co.artists[0].get_bbox_patch() is not None
     assert co.artists[0].get_bbox_patch().get_linewidth() == pytest.approx(0.0)
 
     # Midpoint of former leader line (4.5, 5.0) must NOT hit-test when arrowstyle == "None"
@@ -644,6 +668,7 @@ def test_multiline_text_box_outline_and_callout_no_leader_line(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_switch_reposition_restores_first_and_dimming_fades_bbox_patch(qapp):
@@ -679,6 +704,7 @@ def test_switch_reposition_restores_first_and_dimming_fades_bbox_patch(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_callout_arrow_segment_matches_matplotlib_and_ghost_clips_to_box(qapp):
@@ -721,6 +747,7 @@ def test_callout_arrow_segment_matches_matplotlib_and_ghost_clips_to_box(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_mpl_label_sprite_cache_matches_committed_bbox_and_handles_invalid_mathtext(qapp):
@@ -863,6 +890,7 @@ def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch)
     qapp.processEvents()
 
 
+
 def test_polyline_coordinates_table_edit_copy_paste_and_cancel(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -950,6 +978,7 @@ def test_polyline_coordinates_table_edit_copy_paste_and_cancel(qapp):
     qapp.processEvents()
 
 
+
 def test_ctrl_z_undoes_deletions_and_polyline_delete_vertex(qapp, monkeypatch):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -1032,6 +1061,7 @@ def test_ctrl_z_undoes_deletions_and_polyline_delete_vertex(qapp, monkeypatch):
     qapp.processEvents()
 
 
+
 def _send_undo(widget, qapp):
     ev = QtGui.QKeyEvent(
         QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier
@@ -1064,6 +1094,7 @@ def test_ctrl_z_is_ignored_during_a_reposition_tool(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_undo_keeps_later_edits_in_action_order(qapp, monkeypatch):
@@ -1106,6 +1137,7 @@ def test_undo_keeps_later_edits_in_action_order(qapp, monkeypatch):
     qapp.processEvents()
 
 
+
 def test_polyline_coordinates_keep_bad_first_pasted_row(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -1128,6 +1160,7 @@ def test_polyline_coordinates_keep_bad_first_pasted_row(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_polyline_coordinates_preserve_unchanged_numbers(qapp):
@@ -1153,6 +1186,7 @@ def test_polyline_coordinates_preserve_unchanged_numbers(qapp):
     qapp.processEvents()
 
 
+
 def test_context_menu_hides_delete_vertex_at_two_points(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -1167,6 +1201,7 @@ def test_context_menu_hides_delete_vertex_at_two_points(qapp):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_delete_vertex_button_tracks_coordinates_edits(qapp, monkeypatch):
@@ -1198,6 +1233,7 @@ def test_delete_vertex_button_tracks_coordinates_edits(qapp, monkeypatch):
     qapp.processEvents()
 
 
+
 def test_cancel_new_text_note_does_not_push_undo(qapp, monkeypatch):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
@@ -1213,6 +1249,7 @@ def test_cancel_new_text_note_does_not_push_undo(qapp, monkeypatch):
 
     viewer.close()
     qapp.processEvents()
+
 
 
 def test_save_figure_cancels_reposition_so_markup_is_not_dimmed(qapp, monkeypatch):
@@ -1243,6 +1280,7 @@ def test_save_figure_cancels_reposition_so_markup_is_not_dimmed(qapp, monkeypatc
     qapp.processEvents()
 
 
+
 def test_text_element_highlight_uses_actual_rendered_bounds(qapp):
     from plotcollector.elements import _text_artist_qt_rect
 
@@ -1270,6 +1308,118 @@ def test_text_element_highlight_uses_actual_rendered_bounds(qapp):
     assert len(rects) == 1
     assert rects[0].width() == pytest.approx(actual.width() + 4.0, abs=1.0)
     assert rects[0].height() == pytest.approx(actual.height() + 4.0, abs=1.0)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_invalid_latex_in_labels_and_mixed_escaped_dollar_preview(qapp):
+    from plotcollector.elements import MeasurementElement
+    from plotcollector.label_cache import _MplLabelSpriteCache
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    bad = r"$\frac{1}{$"
+
+    tx = TextElement(ax, (1.0, 5.0), text=bad)
+    tx.apply()
+    co = CalloutElement(ax, (2.0, 2.0), (5.0, 6.0), text=bad)
+    co.apply()
+    ms = MeasurementElement(ax, "vertical", (2.0, 2.0), (2.0, 6.0), 4.0, label_text=bad)
+    ms.apply()
+    canvas.draw()
+    qapp.processEvents()
+
+    assert tx.artists[0].get_parse_math() is False
+    assert co.artists[0].get_parse_math() is False
+    assert ms.artists[-1].get_parse_math() is False
+
+    cache = _MplLabelSpriteCache()
+    mixed = r"\$cost $\frac{1}{$"
+    sp = cache.get(ax, canvas.figure, float(canvas.device_pixel_ratio), mixed, 10.0, "#111111", 1.0, False)
+    assert sp is not None and not sp.image.isNull()
+
+    # Oversized preview grows renderer, clear_throttle() shrinks it back to base size.
+    wide = " ".join(["word"] * 80)
+    sp_wide = cache.get(ax, canvas.figure, float(canvas.device_pixel_ratio), wide, 14.0, "#111111", 1.0, False)
+    assert sp_wide is not None
+    assert cache._r_w > cache._BASE_W
+    cache.clear_throttle()
+    assert cache._r_w == cache._BASE_W and cache._r_h == cache._BASE_H
+    assert cache._renderer is None
+    cache.clear()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_markup_store_add_is_undoable(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    h1 = HLineElement(ax, 2.0)
+    h1.apply()
+    ctrl.store.add(h1)
+    h2 = HLineElement(ax, 6.0)
+    h2.apply()
+    ctrl.store.add(h2)
+    assert ctrl.store.elements == [h1, h2]
+
+    assert ctrl.store.undo() is True
+    assert ctrl.store.elements == [h1]
+    assert h2.artists == []
+    assert ctrl.store.undo() is True
+    assert ctrl.store.elements == []
+    assert h1.artists == []
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polyline_points_dialog_filters_invalid_and_non_finite_rows(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    pl = PolylineElement(ax, [(1.0, 2.0), (3.0, 4.0)])
+    pl.apply()
+
+    dlg = PolylinePointsDialog(pl, parent=canvas)
+    dlg.paste_text("nan\t1.0\n2.0\tinf\nbad\trow\n5.0\t6.0\n7.0\t8.0")
+    pts, invalid = dlg._collect_points()
+    assert pts == [(5.0, 6.0), (7.0, 8.0)]
+    assert invalid == 3
+    dlg.reject()
+    assert pl.points == [(1.0, 2.0), (3.0, 4.0)]
+
+    # Fewer than 2 valid rows prevents _ok() from accepting.
+    dlg2 = PolylinePointsDialog(pl, parent=canvas)
+    dlg2.paste_text("bad\trow\n1.0\tnan")
+    dlg2._ok()
+    assert dlg2.result() == 0
+    dlg2.reject()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_context_menu_schedules_delete_later(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    deleted = []
+    orig_build = canvas.tool_controller.build_context_menu
+
+    def _spy_build(pos, parent=None):
+        menu = orig_build(pos, parent=parent)
+        orig_del = menu.deleteLater
+        menu.deleteLater = lambda: (deleted.append(menu), orig_del())[1]
+        monkeypatch.setattr(menu, "exec", lambda _pos: (_ for _ in ()).throw(RuntimeError("boom")))
+        return menu
+
+    monkeypatch.setattr(canvas.tool_controller, "build_context_menu", _spy_build)
+    ev = QtGui.QContextMenuEvent(
+        QtGui.QContextMenuEvent.Reason.Mouse,
+        QtCore.QPoint(100, 100),
+        QtCore.QPoint(100, 100),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        canvas.contextMenuEvent(ev)
+    assert len(deleted) == 1
 
     viewer.close()
     qapp.processEvents()

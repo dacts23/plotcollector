@@ -354,7 +354,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
                     row.addWidget(QtWidgets.QLabel("Display"))
                     row.addWidget(combo, 1)
                     self._display_combo = combo
-                    if hasattr(self, "_text_edit"):
+                    if hasattr(self, "_text_edit") and isinstance(self._text_edit, QtWidgets.QLineEdit):
                         self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
                         self._text_edit.textChanged.connect(
                             lambda t, c=combo: c.setEnabled(not bool(t.strip()))

@@ -7,7 +7,13 @@ import numpy as np
 from matplotlib.backends.qt_compat import QtCore, QtGui
 
 from .snap import SnapResult, cycle_snap_mode, find_snap
-from .spatial import ScaleTransform, axes_at_point, plot_is_dark
+from .spatial import (
+    ScaleTransform,
+    axes_at_point,
+    dynamic_line_qt_points,
+    plot_is_dark,
+    scale_to_data,
+)
 from .theme import text_width
 
 _SNAP_LABELS = {
@@ -212,7 +218,9 @@ class ToolOverlay(QtCore.QObject):
             return None
 
         idx, pending = spatial_cache.get_line_index(lock_ax, line)
-        if not pending and idx is not None and len(idx.x) >= 2:
+        if pending:
+            return None
+        if idx is not None and len(idx.x) >= 2:
             s_arr = idx.x if lock_axis == "x" else idx.y
             o_arr = idx.y if lock_axis == "x" else idx.x
             s0, s1 = s_arr[:-1], s_arr[1:]
@@ -230,14 +238,12 @@ class ToolOverlay(QtCore.QObject):
             best_other_qt = float(other_qt[best_k])
         else:
             # Dynamic line (e.g. axline / axhline / axvline)
-            try:
-                disp = line.get_transform().transform(np.asarray(line.get_xydata(), dtype=np.float64))
-            except Exception:
+            pts = dynamic_line_qt_points(line, canvas_h, dpr)
+            if pts is None:
                 return None
-            if disp.ndim != 2 or disp.shape[0] < 2 or not np.all(np.isfinite(disp[:2])):
+            qx, qy = pts
+            if not (np.all(np.isfinite(qx[:2])) and np.all(np.isfinite(qy[:2]))):
                 return None
-            qx = disp[:, 0] / dpr
-            qy = canvas_h - disp[:, 1] / dpr
             c_arr = qx if lock_axis == "x" else qy
             o_qt_arr = qy if lock_axis == "x" else qx
             lock_qt = eff_cx if lock_axis == "x" else eff_cy
@@ -256,11 +262,11 @@ class ToolOverlay(QtCore.QObject):
             return None
         try:
             if lock_axis == "x":
-                other_data = best_other_s if lock_ax.get_yscale() == "linear" else float(lock_ax.transScale.inverted().transform([[1.0, best_other_s]])[0, 1])
+                _xd, other_data = scale_to_data(lock_ax, lock_val, best_other_s)
                 if math.isfinite(other_data):
                     return eff_cx, best_other_qt, lock_val, other_data
             else:
-                other_data = best_other_s if lock_ax.get_xscale() == "linear" else float(lock_ax.transScale.inverted().transform([[best_other_s, 1.0]])[0, 0])
+                other_data, _yd = scale_to_data(lock_ax, best_other_s, lock_val)
                 if math.isfinite(other_data):
                     return best_other_qt, eff_cy, other_data, lock_val
         except Exception:
@@ -592,8 +598,8 @@ class ToolOverlay(QtCore.QObject):
                     painter.setPen(QtGui.QPen(tether_color, 1.0, QtCore.Qt.PenStyle.DashLine))
                     painter.drawLine(
                         QtCore.QLineF(
-                            float(self.cursor_pos.x()),
-                            float(self.cursor_pos.y()),
+                            float(base_pos.x()),
+                            float(base_pos.y()),
                             tx,
                             ty,
                         )

@@ -700,3 +700,50 @@ def test_markup_annotations_keep_magnifier_in_crisp_vector_mode():
     # Center-left inside the lens away from line/dot must be white axes bg, NOT sentinel raster green
     px = surface.pixelColor(280, 200)
     assert (px.red(), px.green(), px.blue()) == (255, 255, 255)
+
+
+def test_spatial_cache_invalidates_on_symlog_linthresh_change():
+    fig, ax = plt.subplots(figsize=(5, 4), dpi=100)
+    ax.set_xscale("symlog", linthresh=1.0)
+    (line,) = ax.plot([0.0, 10.0, 20.0], [0.0, 1.0, 2.0])
+    cache = AxesSpatialCache()
+    try:
+        idx1, pending1 = cache.get_line_index(ax, line)
+        assert not pending1 and idx1 is not None
+        ax.set_xscale("symlog", linthresh=10.0)
+        idx2, pending2 = cache.get_line_index(ax, line)
+        assert not pending2 and idx2 is not None
+        assert idx2 is not idx1
+        assert idx2.x[1] == pytest.approx(ax.transScale.transform([[10.0, 0.0]])[0, 0])
+    finally:
+        cache.release()
+
+
+def test_spatial_cache_async_nonlinear_transforms_on_main_thread(monkeypatch):
+    import threading
+
+    main_tid = threading.get_ident()
+    transform_tids = []
+    fig, ax = plt.subplots(figsize=(5, 4), dpi=100)
+    ax.set_xscale("symlog", linthresh=1.0)
+    x = np.linspace(1.0, 100.0, ASYNC_INDEX_THRESHOLD + 10)
+    y = np.sin(x)
+    (line,) = ax.plot(x, y)
+
+    orig_transform = ax.transScale.transform
+
+    def _spy_transform(pts):
+        transform_tids.append(threading.get_ident())
+        return orig_transform(pts)
+
+    monkeypatch.setattr(ax.transScale, "transform", _spy_transform)
+    done = threading.Event()
+    cache = AxesSpatialCache(on_ready=done.set)
+    try:
+        idx, pending = cache.get_line_index(ax, line)
+        assert idx is None and pending is True
+        assert done.wait(timeout=5.0)
+        assert transform_tids
+        assert all(tid == main_tid for tid in transform_tids)
+    finally:
+        cache.release()
