@@ -75,6 +75,7 @@ class ToolOverlay(QtCore.QObject):
         super().__init__(parent)
         self._canvas = canvas
         self.active: bool = False
+        self.show_crosshair: bool = True
         self.tool_name: str = ""
         self.instruction: str = ""
         self.snap_mode: str = "ALL"
@@ -92,8 +93,10 @@ class ToolOverlay(QtCore.QObject):
         self,
         tool_name: str = "Snap Inspect",
         instruction: str = "Move cursor to snap to lines, scatter points, or intersections",
+        show_crosshair: bool = True,
     ):
         self.active = True
+        self.show_crosshair = bool(show_crosshair)
         self.tool_name = tool_name
         self.instruction = instruction
         self.refresh_snap()
@@ -104,6 +107,7 @@ class ToolOverlay(QtCore.QObject):
     def deactivate(self):
         was_active = self.active
         self.active = False
+        self.show_crosshair = True
         self.snap_result = None
         self.in_axes = False
         self.hud_rect = QtCore.QRectF()
@@ -150,6 +154,9 @@ class ToolOverlay(QtCore.QObject):
         cy = float(self.cursor_pos.y())
         axes_list = axes_at_point(self._canvas.figure, cx, cy, float(size.height()), dpr)
         self.in_axes = bool(axes_list)
+        if not self.show_crosshair:
+            self.snap_result = None
+            return
         magnifier = getattr(self._canvas, "magnifier", None)
         if magnifier is None:
             self.snap_result = None
@@ -185,6 +192,7 @@ class ToolOverlay(QtCore.QObject):
     ):
         if (
             not self.active
+            or not self.show_crosshair
             or self.snap_result is None
             or self._canvas is None
             or self._canvas.figure is None
@@ -251,18 +259,22 @@ class ToolOverlay(QtCore.QObject):
         fm_body = QtGui.QFontMetrics(body_font)
         fm_badge = QtGui.QFontMetrics(badge_font)
 
-        badge_text = f"SNAP: {self.snap_mode}"
-        hint_text = "Tab  Snap   \u00b7   LCtrl  Zoom   \u00b7   Esc  Exit"
+        badge_text = f"SNAP: {self.snap_mode}" if self.show_crosshair else ""
+        hint_text = (
+            "Tab  Snap   \u00b7   LCtrl  Zoom   \u00b7   Esc  Exit"
+            if self.show_crosshair
+            else "LCtrl  Zoom   \u00b7   Esc  Exit"
+        )
 
         status_text = ""
-        if self.snap_result is not None:
+        if self.show_crosshair and self.snap_result is not None:
             snap = self.snap_result
             label = _SNAP_LABELS.get(snap.kind, snap.kind.title())
             coord = snap.format_coord()
             status_text = f"Locked: {label}  ({coord})" if coord else f"Locked: {label}"
 
-        badge_w = _text_width(fm_badge, badge_text) + 14.0
-        header_w = _text_width(fm_title, self.tool_name) + 14.0 + badge_w
+        badge_w = (_text_width(fm_badge, badge_text) + 14.0) if badge_text else 0.0
+        header_w = _text_width(fm_title, self.tool_name) + (14.0 + badge_w if badge_text else 0.0)
         body_w = _text_width(fm_body, self.instruction)
         status_w = _text_width(fm_body, status_text) if status_text else 0.0
         hint_w = _text_width(fm_body, hint_text)
@@ -299,23 +311,29 @@ class ToolOverlay(QtCore.QObject):
         painter.setFont(title_font)
         painter.setPen(fg_primary)
         painter.drawText(
-            QtCore.QRectF(rect.left() + pad_x, y, card_w - pad_x * 2.0 - badge_w - 8.0, title_h),
+            QtCore.QRectF(
+                rect.left() + pad_x,
+                y,
+                card_w - pad_x * 2.0 - (badge_w + 8.0 if badge_text else 0.0),
+                title_h,
+            ),
             QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
             self.tool_name,
         )
 
-        badge_rect = QtCore.QRectF(
-            rect.right() - pad_x - badge_w,
-            y + (title_h - 17.0) / 2.0,
-            badge_w,
-            17.0,
-        )
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(QtGui.QColor(_SNAP_BADGE_COLORS.get(self.snap_mode, "#4F46E5")))
-        painter.drawRoundedRect(badge_rect, 8.5, 8.5)
-        painter.setFont(badge_font)
-        painter.setPen(QtGui.QColor("#FFFFFF"))
-        painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge_text)
+        if badge_text:
+            badge_rect = QtCore.QRectF(
+                rect.right() - pad_x - badge_w,
+                y + (title_h - 17.0) / 2.0,
+                badge_w,
+                17.0,
+            )
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(_SNAP_BADGE_COLORS.get(self.snap_mode, "#4F46E5")))
+            painter.drawRoundedRect(badge_rect, 8.5, 8.5)
+            painter.setFont(badge_font)
+            painter.setPen(QtGui.QColor("#FFFFFF"))
+            painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # Instruction
         max_text_w = int(max(40.0, card_w - pad_x * 2.0))
@@ -372,7 +390,7 @@ class ToolOverlay(QtCore.QObject):
         is_dark = plot_is_dark(figure, axes_list)
 
         # 1. Full-axes crosshair & snap glyph
-        if self.cursor_pos is not None:
+        if self.show_crosshair and self.cursor_pos is not None:
             tx = snap.x_qt if snap is not None else float(self.cursor_pos.x())
             ty = snap.y_qt if snap is not None else float(self.cursor_pos.y())
             ax_for_cross = target_ax if target_ax is not None else (axes_list[-1] if axes_list else None)
