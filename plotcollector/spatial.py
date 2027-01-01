@@ -11,9 +11,33 @@ from matplotlib.colors import to_rgba
 ASYNC_INDEX_THRESHOLD = 50_000
 SCATTER_GRID_THRESHOLD = 2_048
 LINE_BLOCK_SIZE = 1_024
+NO_LINE_STYLES = ("None", "none", "", " ")
+NO_MARKERS = (None, "", "None", "none", " ")
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 _EMPTY_I64 = np.empty(0, dtype=np.int64)
+
+
+def color_luminance(rgba) -> float:
+    def _lin(c):
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(rgba[0]) + 0.7152 * _lin(rgba[1]) + 0.0722 * _lin(rgba[2])
+
+
+def plot_is_dark(figure, axes_list=()) -> bool:
+    for ax in reversed(axes_list):
+        fc = ax.get_facecolor()
+        if fc[3] > 0.1:
+            return color_luminance(fc) < 0.45
+    if figure is not None:
+        for ax in figure.axes:
+            if ax.get_visible():
+                fc = ax.get_facecolor()
+                if fc[3] > 0.1:
+                    return color_luminance(fc) < 0.45
+        return color_luminance(figure.get_facecolor()) < 0.45
+    return False
 
 
 def _to_f64_1d(arr):

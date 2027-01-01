@@ -9,6 +9,7 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 from .magnifier import MagnifierOverlay, is_left_ctrl_event
+from .overlay import ToolOverlay
 from .theme import (
     THEMES,
     build_palette,
@@ -110,6 +111,12 @@ _TOOLBAR_ACTION_KEYS = (
     "edit_parameters",
     "save_figure",
 )
+_SNAP_COORD_TAGS = {
+    "intersection": "[INT]",
+    "scatter": "[SCATTER]",
+    "line_vertex": "[VERTEX]",
+    "line": "[LINE]",
+}
 _RESIZE_DEBOUNCE_MS = 50
 _PREFETCH_DELAY_MS = 120
 
@@ -180,7 +187,14 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._commit_resize)
         self.setMouseTracking(True)
-        self.magnifier = MagnifierOverlay(self, parent=self)
+        self._cursor_blanked = False
+        self._saved_base_cursor = None
+        self.magnifier = MagnifierOverlay(
+            self, on_state_change=self._on_magnifier_state, parent=self
+        )
+        self.tool_overlay = ToolOverlay(self, parent=self)
+        self.tool_overlay.stateChanged.connect(self._sync_cursor)
+        self.tool_overlay.snapChanged.connect(self._sync_cursor)
 
     def _capture_snapshot(self):
         if self._resize_snapshot is not None or not hasattr(self, "renderer"):
@@ -284,9 +298,42 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_held = False
         self._draw_pending = False
 
+    def _on_magnifier_state(self):
+        if self.tool_overlay.active:
+            if (
+                self.tool_overlay.cursor_pos is None
+                and self.magnifier.center is not None
+            ):
+                self.tool_overlay.cursor_pos = QtCore.QPointF(self.magnifier.center)
+            self.tool_overlay.refresh_snap()
+            self.tool_overlay.snapChanged.emit()
+            self.update()
+        self._sync_cursor()
+
+    def _sync_cursor(self):
+        want_blank = self.magnifier.active or (
+            self.tool_overlay.active and self.tool_overlay.in_axes
+        )
+        if want_blank and not self._cursor_blanked:
+            if self.testAttribute(QtCore.Qt.WidgetAttribute.WA_SetCursor):
+                self._saved_base_cursor = QtGui.QCursor(self.cursor())
+            else:
+                self._saved_base_cursor = None
+            self.setCursor(QtCore.Qt.CursorShape.BlankCursor)
+            self._cursor_blanked = True
+        elif not want_blank and self._cursor_blanked:
+            if self._saved_base_cursor is not None:
+                self.setCursor(self._saved_base_cursor)
+            else:
+                self.unsetCursor()
+            self._saved_base_cursor = None
+            self._cursor_blanked = False
+
     def mouseMoveEvent(self, event):
+        pos = QtCore.QPointF(_local_point(event))
+        self.tool_overlay.update_cursor(pos)
         if self.magnifier.active:
-            self.magnifier.update_position(QtCore.QPointF(_local_point(event)))
+            self.magnifier.update_position(pos)
         super().mouseMoveEvent(event)
 
     def wheelEvent(self, event):
@@ -300,10 +347,12 @@ class _FigureCanvas(FigureCanvasQTAgg):
 
     def leaveEvent(self, event):
         self.magnifier.deactivate()
+        self.tool_overlay.update_cursor(None)
         super().leaveEvent(event)
 
     def hideEvent(self, event):
         self.magnifier.deactivate()
+        self.tool_overlay.update_cursor(None)
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -331,6 +380,13 @@ class _FigureCanvas(FigureCanvasQTAgg):
                     painter.eraseRect(event.rect())
                     painter.drawImage(QtCore.QPoint(0, 0), image)
                     self._draw_rect_callback(painter)
+                    if self.tool_overlay.active:
+                        self.tool_overlay.paint(
+                            painter,
+                            self.figure,
+                            self.size(),
+                            self.device_pixel_ratio,
+                        )
                     if self.magnifier.active:
                         self.magnifier.paint(
                             painter,
@@ -349,11 +405,13 @@ class _FigurePage(QtWidgets.QWidget):
         figure,
         on_motion=None,
         on_toolbar_state=None,
+        on_snap_changed=None,
         parent=None,
     ):
         super().__init__(parent)
         self._on_motion = on_motion
         self._on_toolbar_state = on_toolbar_state
+        self._on_snap_changed = on_snap_changed
         self._action_connections = []
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -371,6 +429,8 @@ class _FigurePage(QtWidgets.QWidget):
 
         self.canvas.mpl_connect("motion_notify_event", self._handle_motion)
         self.canvas.mpl_connect("draw_event", self._handle_draw)
+        self.canvas.tool_overlay.stateChanged.connect(self._handle_toolbar_state)
+        self.canvas.tool_overlay.snapChanged.connect(self._handle_snap_changed)
         actions = getattr(self.toolbar, "_actions", {})
         for key in ("back", "forward", "pan", "zoom"):
             action = actions.get(key)
@@ -384,12 +444,26 @@ class _FigurePage(QtWidgets.QWidget):
 
     def _handle_draw(self, _event):
         self.canvas.magnifier.on_figure_draw()
+        if self.canvas.tool_overlay.active:
+            self.canvas.tool_overlay.refresh_snap()
 
     def _handle_toolbar_state(self):
         if self._on_toolbar_state is not None:
             self._on_toolbar_state(self)
 
+    def _handle_snap_changed(self):
+        if self._on_snap_changed is not None:
+            self._on_snap_changed(self)
+
     def release(self):
+        try:
+            self.canvas.tool_overlay.stateChanged.disconnect(self._handle_toolbar_state)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self.canvas.tool_overlay.snapChanged.disconnect(self._handle_snap_changed)
+        except (RuntimeError, TypeError):
+            pass
         for action in self._action_connections:
             try:
                 action.changed.disconnect(self._handle_toolbar_state)
@@ -398,11 +472,13 @@ class _FigurePage(QtWidgets.QWidget):
         self._action_connections.clear()
         self._on_motion = None
         self._on_toolbar_state = None
+        self._on_snap_changed = None
         # Drop canvas callbacks so queued events cannot reach widgets being deleted.
         for callbacks in list(self.canvas.callbacks.callbacks.values()):
             for callback_id in list(callbacks):
                 self.canvas.mpl_disconnect(callback_id)
         self.canvas.stop_pending_work()
+        self.canvas.tool_overlay.release()
         self.canvas.magnifier.release()
         figure = self.canvas.figure
         if figure is not None:
@@ -866,6 +942,7 @@ class _Viewer(QtWidgets.QMainWindow):
         self._groups = {}
         self._sidebar_visible = True
         self._resize_held = False
+        self._snap_mode = "ALL"
 
         central = QtWidgets.QWidget()
         central.setObjectName("AppRoot")
@@ -941,6 +1018,11 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_zoom = self._make_tool_btn(
             "Zoom", "Zoom to rectangle", checkable=True
         )
+        self._btn_snap = self._make_tool_btn(
+            "Snap inspect",
+            "Inspect & snap to plot geometry (Tab: mode, Esc: exit)",
+            checkable=True,
+        )
         self._btn_subplots = self._make_tool_btn(
             "Configure subplots", "Configure subplots"
         )
@@ -954,6 +1036,7 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_forward.clicked.connect(lambda: self._call_mpl("forward"))
         self._btn_pan.clicked.connect(lambda: self._call_mpl("pan"))
         self._btn_zoom.clicked.connect(lambda: self._call_mpl("zoom"))
+        self._btn_snap.clicked.connect(self._toggle_snap_tool)
         self._btn_subplots.clicked.connect(
             lambda: self._call_mpl("configure_subplots")
         )
@@ -976,7 +1059,7 @@ class _Viewer(QtWidgets.QMainWindow):
         for btn in (self._btn_home, self._btn_back, self._btn_forward):
             layout.addWidget(btn)
         layout.addWidget(self._make_vsep())
-        for btn in (self._btn_pan, self._btn_zoom):
+        for btn in (self._btn_pan, self._btn_zoom, self._btn_snap):
             layout.addWidget(btn)
         layout.addWidget(self._make_vsep())
         for btn in (self._btn_subplots, self._btn_customize, self._btn_save):
@@ -1223,6 +1306,7 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_forward.setIcon(make_svg_icon("forward", icon_color, 15))
         self._btn_pan.setIcon(make_svg_icon("pan", icon_color, 15))
         self._btn_zoom.setIcon(make_svg_icon("zoom", icon_color, 15))
+        self._btn_snap.setIcon(make_svg_icon("crosshair", icon_color, 15))
         self._btn_subplots.setIcon(make_svg_icon("subplots", icon_color, 15))
         self._btn_customize.setIcon(make_svg_icon("customize", icon_color, 15))
         self._btn_save.setIcon(make_svg_icon("save", icon_color, 15))
@@ -1304,10 +1388,12 @@ class _Viewer(QtWidgets.QMainWindow):
         if not 0 <= row < len(self._figures):
             return
         if self._current_page is not None:
+            self._current_page.canvas.tool_overlay.deactivate()
             self._current_page.canvas.magnifier.deactivate()
         if row == self._prefetched_row:
             self._prefetched_row = None
         page = self._page_for(row)
+        page.canvas.tool_overlay.snap_mode = self._snap_mode
         if self._current_index is not None and self._current_index != row:
             self._previous_row = self._current_index
         self._current_index = row
@@ -1324,6 +1410,7 @@ class _Viewer(QtWidgets.QMainWindow):
                 self._figures[row],
                 on_motion=self._on_canvas_motion,
                 on_toolbar_state=self._on_page_toolbar_state,
+                on_snap_changed=self._on_page_snap_changed,
                 parent=self._stack,
             )
             self._pages[row] = page
@@ -1370,9 +1457,30 @@ class _Viewer(QtWidgets.QMainWindow):
         page.setGeometry(rect)
         page.canvas.prefetch(rect.size())
 
+    def _toggle_snap_tool(self):
+        if self._current_page is None:
+            return
+        overlay = self._current_page.canvas.tool_overlay
+        if overlay.active:
+            overlay.deactivate()
+            self._sync_toolbar_state()
+            return
+        actions = getattr(self._current_page.toolbar, "_actions", {})
+        for key in ("pan", "zoom"):
+            action = actions.get(key)
+            if action is not None and action.isChecked():
+                method = getattr(self._current_page.toolbar, key, None)
+                if method is not None:
+                    method()
+        overlay.snap_mode = self._snap_mode
+        overlay.activate()
+        self._sync_toolbar_state()
+
     def _call_mpl(self, method_name):
         if self._current_page is None:
             return
+        if method_name in ("pan", "zoom") and self._current_page.canvas.tool_overlay.active:
+            self._current_page.canvas.tool_overlay.deactivate()
         self._current_page.canvas.flush_resize()
         method = getattr(self._current_page.toolbar, method_name, None)
         if method is not None:
@@ -1382,6 +1490,13 @@ class _Viewer(QtWidgets.QMainWindow):
     def _on_page_toolbar_state(self, page):
         if page is self._current_page:
             self._sync_toolbar_state()
+
+    def _on_page_snap_changed(self, page):
+        if page is not self._current_page:
+            return
+        overlay = page.canvas.tool_overlay
+        if overlay.active:
+            self._update_coord_label_from_snap(overlay.snap_result)
 
     def _sync_toolbar_state(self):
         actions = (
@@ -1398,9 +1513,33 @@ class _Viewer(QtWidgets.QMainWindow):
                 btn.setChecked(action is not None and action.isChecked())
                 btn.blockSignals(blocked)
             self._sync_toolbar_button(btn)
+        snap_enabled = self._current_page is not None
+        snap_checked = (
+            self._current_page.canvas.tool_overlay.active
+            if snap_enabled
+            else False
+        )
+        self._btn_snap.setEnabled(snap_enabled)
+        blocked = self._btn_snap.blockSignals(True)
+        self._btn_snap.setChecked(snap_checked)
+        self._btn_snap.blockSignals(blocked)
+        self._sync_toolbar_button(self._btn_snap)
+
+    def _update_coord_label_from_snap(self, snap):
+        if snap is None:
+            return False
+        tag = _SNAP_COORD_TAGS.get(snap.kind, "")
+        text = snap.format_coord()
+        if text:
+            self._coord_lbl.setText(f"{tag} {text}" if tag else text)
+            return True
+        return False
 
     def _on_canvas_motion(self, page, event):
         if page is not self._current_page:
+            return
+        overlay = page.canvas.tool_overlay
+        if overlay.active and self._update_coord_label_from_snap(overlay.snap_result):
             return
         if event.inaxes and event.xdata is not None and event.ydata is not None:
             try:
@@ -1468,6 +1607,35 @@ class _Viewer(QtWidgets.QMainWindow):
             and isinstance(watched, QtWidgets.QWidget)
             and watched.window() is self
         ):
+            overlay = self._current_page.canvas.tool_overlay
+            key = event.key()
+            if (
+                overlay.active
+                and not self._search_input.hasFocus()
+                and key
+                in (
+                    QtCore.Qt.Key.Key_Escape,
+                    QtCore.Qt.Key.Key_Tab,
+                    QtCore.Qt.Key.Key_Backtab,
+                )
+            ):
+                if etype == QtCore.QEvent.Type.ShortcutOverride:
+                    event.accept()
+                    return True
+                if key == QtCore.Qt.Key.Key_Escape:
+                    overlay.deactivate()
+                    return True
+                step = (
+                    -1
+                    if key == QtCore.Qt.Key.Key_Backtab
+                    or bool(event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier)
+                    else 1
+                )
+                overlay.cycle_snap_mode(step)
+                self._snap_mode = overlay.snap_mode
+                if not self._update_coord_label_from_snap(overlay.snap_result):
+                    self._coord_lbl.setText(f"SNAP: {self._snap_mode}")
+                return True
             if is_left_ctrl_event(event):
                 if etype == QtCore.QEvent.Type.KeyPress and not event.isAutoRepeat():
                     canvas = self._current_page.canvas
@@ -1481,7 +1649,7 @@ class _Viewer(QtWidgets.QMainWindow):
                         canvas.magnifier.activate(QtCore.QPointF(local))
             elif (
                 self._current_page.canvas.magnifier.active
-                and event.key() != QtCore.Qt.Key.Key_Control
+                and key != QtCore.Qt.Key.Key_Control
             ):
                 self._current_page.canvas.magnifier.deactivate()
         elif (

@@ -1,0 +1,412 @@
+from matplotlib.backends.qt_compat import QtCore, QtGui
+
+from .snap import SnapResult, cycle_snap_mode, find_snap
+from .spatial import ScaleTransform, axes_at_point, plot_is_dark
+
+_SNAP_LABELS = {
+    "intersection": "Intersection",
+    "scatter": "Scatter",
+    "line_vertex": "Vertex",
+    "line": "Line",
+}
+_SNAP_BADGE_COLORS = {
+    "ALL": "#4F46E5",
+    "LINE": "#059669",
+    "SCATTER": "#2563EB",
+    "OFF": "#64748B",
+}
+
+
+def _draw_snap_glyph(painter: QtGui.QPainter, x: float, y: float, kind: str, is_dark: bool):
+    painter.save()
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+    if kind == "intersection":
+        color = QtGui.QColor("#F59E0B") if is_dark else QtGui.QColor("#D97706")
+        painter.setPen(QtGui.QPen(color, 1.8))
+        r = 6.5
+        a = 5.5
+        painter.drawEllipse(QtCore.QPointF(x, y), r, r)
+        painter.drawLines(
+            [
+                QtCore.QLineF(x - a, y - a, x + a, y + a),
+                QtCore.QLineF(x - a, y + a, x + a, y - a),
+            ]
+        )
+    elif kind == "scatter":
+        color = QtGui.QColor("#38BDF8") if is_dark else QtGui.QColor("#2563EB")
+        painter.setPen(QtGui.QPen(color, 1.8))
+        painter.drawEllipse(QtCore.QPointF(x, y), 5.5, 5.5)
+        painter.setBrush(color)
+        painter.drawEllipse(QtCore.QPointF(x, y), 1.5, 1.5)
+    elif kind == "line_vertex":
+        color = QtGui.QColor("#34D399") if is_dark else QtGui.QColor("#059669")
+        painter.setPen(QtGui.QPen(color, 1.8))
+        painter.drawRect(QtCore.QRectF(x - 4.5, y - 4.5, 9.0, 9.0))
+    else:
+        color = QtGui.QColor("#34D399") if is_dark else QtGui.QColor("#059669")
+        painter.setPen(QtGui.QPen(color, 1.8))
+        d = 5.5
+        painter.drawPolygon(
+            QtGui.QPolygonF(
+                [
+                    QtCore.QPointF(x, y - d),
+                    QtCore.QPointF(x + d, y),
+                    QtCore.QPointF(x, y + d),
+                    QtCore.QPointF(x - d, y),
+                ]
+            )
+        )
+    painter.restore()
+
+
+def _text_width(fm: QtGui.QFontMetrics, text: str) -> float:
+    return float(
+        fm.horizontalAdvance(text) if hasattr(fm, "horizontalAdvance") else fm.width(text)
+    )
+
+
+class ToolOverlay(QtCore.QObject):
+    stateChanged = QtCore.Signal()
+    snapChanged = QtCore.Signal()
+
+    def __init__(self, canvas, parent=None):
+        super().__init__(parent)
+        self._canvas = canvas
+        self.active: bool = False
+        self.tool_name: str = ""
+        self.instruction: str = ""
+        self.snap_mode: str = "ALL"
+        self.cursor_pos: QtCore.QPointF | None = None
+        self.snap_result: SnapResult | None = None
+        self.in_axes: bool = False
+        self.hud_rect: QtCore.QRectF = QtCore.QRectF()
+        self.extra_canvas_painters: list = []
+
+        magnifier = getattr(canvas, "magnifier", None)
+        if magnifier is not None:
+            magnifier.extra_painters.append(self.paint_in_lens)
+
+    def activate(
+        self,
+        tool_name: str = "Snap Inspect",
+        instruction: str = "Move cursor to snap to lines, scatter points, or intersections",
+    ):
+        self.active = True
+        self.tool_name = tool_name
+        self.instruction = instruction
+        self.refresh_snap()
+        self.stateChanged.emit()
+        if self._canvas is not None:
+            self._canvas.update()
+
+    def deactivate(self):
+        was_active = self.active
+        self.active = False
+        self.snap_result = None
+        self.in_axes = False
+        self.hud_rect = QtCore.QRectF()
+        if was_active:
+            self.stateChanged.emit()
+            if self._canvas is not None:
+                self._canvas.update()
+
+    def set_snap_mode(self, mode: str):
+        if mode not in _SNAP_BADGE_COLORS:
+            return
+        self.snap_mode = mode
+        if self.active:
+            self.refresh_snap()
+            self.stateChanged.emit()
+            if self._canvas is not None:
+                self._canvas.update()
+
+    def cycle_snap_mode(self, step: int = 1):
+        self.set_snap_mode(cycle_snap_mode(self.snap_mode, step))
+
+    def update_cursor(self, pos: QtCore.QPointF | None):
+        self.cursor_pos = QtCore.QPointF(pos) if pos is not None else None
+        if not self.active:
+            return
+        self.refresh_snap()
+        self.snapChanged.emit()
+        if self._canvas is not None:
+            self._canvas.update()
+
+    def refresh_snap(self):
+        if (
+            not self.active
+            or self.cursor_pos is None
+            or self._canvas is None
+            or self._canvas.figure is None
+        ):
+            self.snap_result = None
+            self.in_axes = False
+            return
+        dpr = float(self._canvas.device_pixel_ratio)
+        size = self._canvas.size()
+        cx = float(self.cursor_pos.x())
+        cy = float(self.cursor_pos.y())
+        axes_list = axes_at_point(self._canvas.figure, cx, cy, float(size.height()), dpr)
+        self.in_axes = bool(axes_list)
+        magnifier = getattr(self._canvas, "magnifier", None)
+        if magnifier is None:
+            self.snap_result = None
+            return
+        zoom = magnifier.zoom if magnifier.active else 1.0
+        self.snap_result = find_snap(
+            self._canvas.figure,
+            cx,
+            cy,
+            size,
+            dpr,
+            magnifier._spatial,
+            mode=self.snap_mode,
+            zoom=zoom,
+        )
+
+    def release(self):
+        magnifier = getattr(self._canvas, "magnifier", None)
+        if magnifier is not None and self.paint_in_lens in magnifier.extra_painters:
+            magnifier.extra_painters.remove(self.paint_in_lens)
+        self.extra_canvas_painters.clear()
+        self.active = False
+        self.snap_result = None
+        self.in_axes = False
+        self._canvas = None
+
+    def paint_in_lens(
+        self,
+        painter: QtGui.QPainter,
+        center: QtCore.QPointF,
+        zoom: float,
+        radius: float,
+    ):
+        if (
+            not self.active
+            or self.snap_result is None
+            or self._canvas is None
+            or self._canvas.figure is None
+        ):
+            return
+        snap = self.snap_result
+        cx = float(center.x())
+        cy = float(center.y())
+        mx = cx + (snap.x_qt - cx) * zoom
+        my = cy + (snap.y_qt - cy) * zoom
+        is_dark = plot_is_dark(self._canvas.figure, (snap.axes,))
+
+        # Subtle lock crosshair inside the magnified lens
+        line_color = (
+            QtGui.QColor(248, 250, 252, 130)
+            if is_dark
+            else QtGui.QColor(15, 23, 42, 115)
+        )
+        painter.save()
+        pen = QtGui.QPen(line_color, 1.0, QtCore.Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        gap = 7.0
+        painter.drawLines(
+            [
+                QtCore.QLineF(cx - radius, my, mx - gap, my),
+                QtCore.QLineF(mx + gap, my, cx + radius, my),
+                QtCore.QLineF(mx, cy - radius, mx, my - gap),
+                QtCore.QLineF(mx, my + gap, mx, cy + radius),
+            ]
+        )
+        painter.restore()
+        _draw_snap_glyph(painter, mx, my, snap.kind, is_dark)
+
+    def _paint_hud(
+        self,
+        painter: QtGui.QPainter,
+        canvas_size: QtCore.QSize,
+        is_dark: bool,
+    ):
+        # High-contrast adaptive card: inky black on light plots, white on dark plots.
+        if is_dark:
+            bg = QtGui.QColor(250, 252, 255, 242)
+            border = QtGui.QColor(203, 213, 225, 230)
+            fg_primary = QtGui.QColor("#0F172A")
+            fg_secondary = QtGui.QColor("#334155")
+            fg_hint = QtGui.QColor("#64748B")
+        else:
+            bg = QtGui.QColor(11, 15, 25, 236)
+            border = QtGui.QColor(30, 41, 59, 220)
+            fg_primary = QtGui.QColor("#F8FAFC")
+            fg_secondary = QtGui.QColor("#CBD5E1")
+            fg_hint = QtGui.QColor("#94A3B8")
+
+        title_font = QtGui.QFont()
+        title_font.setPointSize(9)
+        title_font.setBold(True)
+        body_font = QtGui.QFont()
+        body_font.setPointSize(8)
+        badge_font = QtGui.QFont()
+        badge_font.setPointSize(7)
+        badge_font.setBold(True)
+
+        fm_title = QtGui.QFontMetrics(title_font)
+        fm_body = QtGui.QFontMetrics(body_font)
+        fm_badge = QtGui.QFontMetrics(badge_font)
+
+        badge_text = f"SNAP: {self.snap_mode}"
+        hint_text = "Tab  Snap   \u00b7   LCtrl  Zoom   \u00b7   Esc  Exit"
+
+        status_text = ""
+        if self.snap_result is not None:
+            snap = self.snap_result
+            label = _SNAP_LABELS.get(snap.kind, snap.kind.title())
+            coord = snap.format_coord()
+            status_text = f"Locked: {label}  ({coord})" if coord else f"Locked: {label}"
+
+        badge_w = _text_width(fm_badge, badge_text) + 14.0
+        header_w = _text_width(fm_title, self.tool_name) + 14.0 + badge_w
+        body_w = _text_width(fm_body, self.instruction)
+        status_w = _text_width(fm_body, status_text) if status_text else 0.0
+        hint_w = _text_width(fm_body, hint_text)
+
+        pad_x = 12.0
+        pad_y = 10.0
+        card_w = min(
+            max(220.0, header_w, body_w, status_w, hint_w) + pad_x * 2.0,
+            max(220.0, float(canvas_size.width()) - 24.0),
+        )
+        line_h = float(fm_body.height())
+        title_h = max(float(fm_title.height()), 18.0)
+        card_h = pad_y * 2.0 + title_h + 6.0 + line_h + 6.0 + line_h
+        if status_text:
+            card_h += line_h + 4.0
+
+        margin = 12.0
+        rect = QtCore.QRectF(
+            float(canvas_size.width()) - card_w - margin,
+            margin,
+            card_w,
+            card_h,
+        )
+        self.hud_rect = rect
+
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(bg)
+        painter.setPen(QtGui.QPen(border, 1.0))
+        painter.drawRoundedRect(rect, 8.0, 8.0)
+
+        # Header: tool name + snap badge
+        y = rect.top() + pad_y
+        painter.setFont(title_font)
+        painter.setPen(fg_primary)
+        painter.drawText(
+            QtCore.QRectF(rect.left() + pad_x, y, card_w - pad_x * 2.0 - badge_w - 8.0, title_h),
+            QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+            self.tool_name,
+        )
+
+        badge_rect = QtCore.QRectF(
+            rect.right() - pad_x - badge_w,
+            y + (title_h - 17.0) / 2.0,
+            badge_w,
+            17.0,
+        )
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor(_SNAP_BADGE_COLORS.get(self.snap_mode, "#4F46E5")))
+        painter.drawRoundedRect(badge_rect, 8.5, 8.5)
+        painter.setFont(badge_font)
+        painter.setPen(QtGui.QColor("#FFFFFF"))
+        painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        # Instruction
+        max_text_w = int(max(40.0, card_w - pad_x * 2.0))
+        y += title_h + 6.0
+        painter.setFont(body_font)
+        painter.setPen(fg_secondary)
+        painter.drawText(
+            QtCore.QRectF(rect.left() + pad_x, y, card_w - pad_x * 2.0, line_h),
+            QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+            fm_body.elidedText(self.instruction, QtCore.Qt.TextElideMode.ElideRight, max_text_w),
+        )
+        y += line_h
+
+        # Optional snapped readout
+        if status_text:
+            y += 4.0
+            painter.setPen(QtGui.QColor("#0284C7") if is_dark else QtGui.QColor("#38BDF8"))
+            painter.drawText(
+                QtCore.QRectF(rect.left() + pad_x, y, card_w - pad_x * 2.0, line_h),
+                QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+                fm_body.elidedText(status_text, QtCore.Qt.TextElideMode.ElideRight, max_text_w),
+            )
+            y += line_h
+
+        # Key hints footer
+        y += 6.0
+        painter.setPen(fg_hint)
+        painter.drawText(
+            QtCore.QRectF(rect.left() + pad_x, y, card_w - pad_x * 2.0, line_h),
+            QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+            hint_text,
+        )
+        painter.restore()
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        figure,
+        canvas_size: QtCore.QSize,
+        dpr: float,
+    ):
+        if not self.active or figure is None:
+            return
+        canvas_h = float(canvas_size.height())
+        snap = self.snap_result
+        target_ax = snap.axes if snap is not None else None
+        axes_list = []
+        if target_ax is not None:
+            axes_list = [target_ax]
+        elif self.cursor_pos is not None:
+            axes_list = axes_at_point(
+                figure, float(self.cursor_pos.x()), float(self.cursor_pos.y()), canvas_h, dpr
+            )
+        is_dark = plot_is_dark(figure, axes_list)
+
+        # 1. Full-axes crosshair & snap glyph
+        if self.cursor_pos is not None:
+            tx = snap.x_qt if snap is not None else float(self.cursor_pos.x())
+            ty = snap.y_qt if snap is not None else float(self.cursor_pos.y())
+            ax_for_cross = target_ax if target_ax is not None else (axes_list[-1] if axes_list else None)
+            if ax_for_cross is not None:
+                st = ScaleTransform.from_axes(ax_for_cross, canvas_h, dpr)
+                if st is not None:
+                    alpha = 185 if snap is not None else 120
+                    cross_color = (
+                        QtGui.QColor(241, 245, 249, alpha)
+                        if is_dark
+                        else QtGui.QColor(15, 23, 42, alpha)
+                    )
+                    painter.save()
+                    painter.setClipRect(
+                        QtCore.QRectF(st.ax_x0, st.ax_y0, st.ax_x1 - st.ax_x0, st.ax_y1 - st.ax_y0)
+                    )
+                    pen = QtGui.QPen(cross_color, 1.0, QtCore.Qt.PenStyle.DashLine)
+                    painter.setPen(pen)
+                    gap = 6.0
+                    painter.drawLines(
+                        [
+                            QtCore.QLineF(st.ax_x0, ty, tx - gap, ty),
+                            QtCore.QLineF(tx + gap, ty, st.ax_x1, ty),
+                            QtCore.QLineF(tx, st.ax_y0, tx, ty - gap),
+                            QtCore.QLineF(tx, ty + gap, tx, st.ax_y1),
+                        ]
+                    )
+                    painter.restore()
+            if snap is not None:
+                _draw_snap_glyph(painter, tx, ty, snap.kind, is_dark)
+
+        # 2. Extra canvas painters (Phase 3/4 live rubber-band geometry)
+        for fn in list(self.extra_canvas_painters):
+            fn(painter, figure, canvas_size, dpr)
+
+        # 3. Adaptive top-right HUD card
+        self._paint_hud(painter, canvas_size, is_dark)

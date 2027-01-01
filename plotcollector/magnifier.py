@@ -6,10 +6,13 @@ from matplotlib.collections import PathCollection
 
 from .spatial import (
     AxesSpatialCache,
+    NO_LINE_STYLES,
+    NO_MARKERS,
     ScaleTransform,
     axes_at_point,
     extract_artist_rgba,
     has_non_vector_artists,
+    plot_is_dark,
 )
 
 DEFAULT_RADIUS = 92
@@ -18,8 +21,6 @@ DEFAULT_ZOOM_INDEX = 3
 VECTOR_DRAW_LIMIT = 1_500
 WIN_SCAN_LCTRL = 29
 
-_NO_LINE_STYLES = ("None", "none", "", " ")
-_NO_MARKERS = (None, "", "None", "none", " ")
 _PEN_STYLE_MAP = {
     "--": QtCore.Qt.PenStyle.DashLine,
     ":": QtCore.Qt.PenStyle.DotLine,
@@ -42,13 +43,6 @@ def is_left_ctrl_event(event: QtGui.QKeyEvent) -> bool:
     if event.nativeVirtualKey() == 0xFFE4:
         return False
     return True
-
-
-def _color_luminance(rgba) -> float:
-    def _lin(c):
-        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(rgba[0]) + 0.7152 * _lin(rgba[1]) + 0.0722 * _lin(rgba[2])
 
 
 def _rgba_tuple_to_qcolor(rgba_u8) -> QtGui.QColor:
@@ -157,9 +151,10 @@ def _draw_scatter_markers(
 class MagnifierOverlay(QtCore.QObject):
     _index_ready = QtCore.Signal()
 
-    def __init__(self, canvas, parent=None):
+    def __init__(self, canvas, on_state_change=None, parent=None):
         super().__init__(parent)
         self._canvas = canvas
+        self._on_state_change = on_state_change
         self.radius = DEFAULT_RADIUS
         self._zoom_index = DEFAULT_ZOOM_INDEX
         self.active = False
@@ -183,7 +178,12 @@ class MagnifierOverlay(QtCore.QObject):
         except RuntimeError:
             pass
 
+    def _notify_state_change(self):
+        if self._on_state_change is not None:
+            self._on_state_change()
+
     def _handle_index_ready(self):
+        self._notify_state_change()
         if self.active and self.center is not None:
             self._repaint_dirty(self.center)
 
@@ -209,6 +209,8 @@ class MagnifierOverlay(QtCore.QObject):
             self._canvas.update(update_rect)
 
     def _hide_cursor(self):
+        if self._on_state_change is not None:
+            return
         if self._cursor_hidden or self._canvas is None:
             return
         if self._canvas.testAttribute(QtCore.Qt.WidgetAttribute.WA_SetCursor):
@@ -219,6 +221,8 @@ class MagnifierOverlay(QtCore.QObject):
         self._cursor_hidden = True
 
     def _restore_cursor(self):
+        if self._on_state_change is not None:
+            return
         if not self._cursor_hidden or self._canvas is None:
             return
         if self._saved_cursor is not None:
@@ -232,6 +236,7 @@ class MagnifierOverlay(QtCore.QObject):
         self.center = QtCore.QPointF(pos)
         self.active = True
         self._hide_cursor()
+        self._notify_state_change()
         self._repaint_dirty(self.center)
 
     def deactivate(self):
@@ -239,6 +244,8 @@ class MagnifierOverlay(QtCore.QObject):
         self.active = False
         self.center = None
         self._restore_cursor()
+        if was_active:
+            self._notify_state_change()
         if was_active or self._last_dirty is not None:
             self._repaint_dirty(None)
 
@@ -255,6 +262,7 @@ class MagnifierOverlay(QtCore.QObject):
         if new_index == self._zoom_index:
             return
         self._zoom_index = new_index
+        self._notify_state_change()
         if self.active and self.center is not None:
             self._repaint_dirty(self.center)
 
@@ -265,6 +273,7 @@ class MagnifierOverlay(QtCore.QObject):
 
     def release(self):
         self.deactivate()
+        self._on_state_change = None
         self.extra_painters.clear()
         self._spatial.release()
         self._canvas = None
@@ -427,7 +436,7 @@ class MagnifierOverlay(QtCore.QObject):
     ):
         sxmin, symin, sxmax, symax = query_box
         ls = line.get_linestyle()
-        if ls not in _NO_LINE_STYLES:
+        if ls not in NO_LINE_STYLES:
             x0, y0, x1, y1 = idx.query_segments(sxmin, symin, sxmax, symax)
             n_seg = len(x0)
             if n_seg:
@@ -464,7 +473,7 @@ class MagnifierOverlay(QtCore.QObject):
                 painter.restore()
 
         marker = line.get_marker()
-        if marker not in _NO_MARKERS:
+        if marker not in NO_MARKERS:
             vx, vy = idx.query_vertices(sxmin, symin, sxmax, symax)
             if len(vx):
                 qvx, qvy = st.scale_to_qt(vx, vy)
@@ -542,13 +551,7 @@ class MagnifierOverlay(QtCore.QObject):
         canvas_h = float(canvas_size.height())
 
         axes_list = axes_at_point(figure, cx, cy, canvas_h, dpr)
-        bg_rgba = figure.get_facecolor()
-        for ax in reversed(axes_list):
-            fc = ax.get_facecolor()
-            if fc[3] > 0.1:
-                bg_rgba = fc
-                break
-        is_dark = _color_luminance(bg_rgba) < 0.45
+        is_dark = plot_is_dark(figure, axes_list)
         fig_bg_color = _rgba_tuple_to_qcolor(extract_artist_rgba(figure.get_facecolor()))
         outline_color = (
             QtGui.QColor(255, 255, 255, 95) if is_dark else QtGui.QColor(15, 23, 42, 90)
