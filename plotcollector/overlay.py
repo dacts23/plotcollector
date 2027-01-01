@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 from matplotlib.backends.qt_compat import QtCore, QtGui
+from matplotlib.lines import AxLine
 
 from .snap import SNAP_RADIUS_PX, SnapResult, _tier_radii, cycle_snap_mode, find_snap
 from .spatial import (
@@ -251,6 +252,8 @@ class ToolOverlay(QtCore.QObject):
                 if abs(dc) <= 1e-12:
                     return None
                 t_d = (lock_qt - c_arr[0]) / dc
+                if not isinstance(line, AxLine) and (t_d < 0.0 or t_d > 1.0):
+                    return None
                 best_other_qt = float(o_qt_arr[0] + t_d * (o_qt_arr[1] - o_qt_arr[0]))
             else:
                 c0, c1 = c_arr[:-1], c_arr[1:]

@@ -309,6 +309,29 @@ def test_is_left_ctrl_event_rejects_right_ctrl_on_windows(monkeypatch):
     assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_A, 29)) is False
 
 
+def test_is_left_ctrl_event_rejects_right_ctrl_on_linux_and_macos(monkeypatch):
+    class _FakeKeyEvent:
+        def __init__(self, key, vk):
+            self._key = key
+            self._vk = vk
+
+        def key(self):
+            return self._key
+
+        def nativeVirtualKey(self):
+            return self._vk
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0xFFE3)) is True
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0xFFE4)) is False
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0)) is True
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0x3B)) is True
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0x3E)) is False
+    assert is_left_ctrl_event(_FakeKeyEvent(QtCore.Qt.Key.Key_Control, 0)) is True
+
+
 def test_magnifier_activation_dismissal_and_wheel_zoom(qapp, monkeypatch):
     fig1 = plt.figure()
     fig1.add_subplot().plot([0, 1], [0, 1])

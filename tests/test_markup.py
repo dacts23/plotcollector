@@ -1617,3 +1617,43 @@ def test_redraw_context_menu_and_undo_guard_mid_placement(qapp):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_edit_hover_cleared_on_undo_and_remove(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    hl = HLineElement(ax, 5.0)
+    hl.apply()
+    ctrl.store.add(hl)
+
+    ctrl.start_tool("edit")
+    ctrl._hovered_element = hl
+    assert ctrl.store.undo() is True
+    assert ctrl._hovered_element is None
+
+    hl2 = VLineElement(ax, 4.0)
+    hl2.apply()
+    ctrl.store.add(hl2)
+    ctrl._hovered_element = hl2
+    ctrl.store.remove(hl2)
+    assert ctrl._hovered_element is None
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_dotted_label_tokens_do_not_crash_and_safe_parse_math():
+    from plotcollector.elements import format_measurement_text, safe_parse_math
+
+    assert format_measurement_text("vertical", 1.0, 2.0, label_text="{delta.real}") == "{delta.real}"
+    assert format_measurement_text("vertical", 1.0, 2.0, label_text="{delta} {pct.upper}") == "+1.000 {pct.upper}"
+
+    fig, ax = plt.subplots()
+    co = CalloutElement(ax, (1.0, 2.0), (3.0, 4.0), text="{x} {y.upper}", decimals=1)
+    assert co.formatted_text() == "1.0 {y.upper}"
+
+    assert safe_parse_math("plain label", fig) is True
+    assert safe_parse_math(r"$x^2 + 1$", fig) is True
+    assert safe_parse_math(r"$\frac{1}{$", fig) is False
+    assert safe_parse_math(r"\$100", fig) is True
+    plt.close(fig)

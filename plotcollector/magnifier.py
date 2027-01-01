@@ -36,6 +36,9 @@ def is_left_ctrl_event(event: QtGui.QKeyEvent) -> bool:
         if scan != 0:
             return scan == WIN_SCAN_LCTRL
         return True
+    if sys.platform == "darwin":
+        # macOS Carbon kVK_RightControl == 0x3E
+        return event.nativeVirtualKey() != 0x3E
     # X11 XK_Control_R == 0xFFE4
     if event.nativeVirtualKey() == 0xFFE4:
         return False

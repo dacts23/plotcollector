@@ -681,3 +681,30 @@ def test_axis_lock_log_x_large_value_and_curve_fallback(qapp):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_axis_lock_does_not_extend_finite_two_point_dynamic_line(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    (finite_line,) = ax.plot([0.2, 0.4], [0.2, 0.4], transform=ax.transAxes)
+    inf_line = ax.axline((0.0, 2.0), (1.0, 3.0))
+    canvas.draw()
+    qapp.processEvents()
+
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    ov = canvas.tool_overlay
+    cache = canvas.magnifier._spatial
+    p_outside = data_to_qt(ax, 6.0, 6.0, ch, dpr)
+    assert ov._intersect_line_with_axis_lock(
+        finite_line, ax, "x", 6.0, p_outside[0], p_outside[1], ch, dpr, cache
+    ) is None
+
+    p_on_inf = data_to_qt(ax, 6.0, 8.0, ch, dpr)
+    hit = ov._intersect_line_with_axis_lock(
+        inf_line, ax, "x", 6.0, p_on_inf[0], p_on_inf[1], ch, dpr, cache
+    )
+    assert hit is not None
+    assert hit[2] == pytest.approx(6.0, abs=1e-6)
+    assert hit[3] == pytest.approx(8.0, abs=1e-6)
+
+    viewer.close()
+    qapp.processEvents()

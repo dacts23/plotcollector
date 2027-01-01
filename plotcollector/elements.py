@@ -65,15 +65,12 @@ def format_measurement_text(
     p_str = f"{pct:+.{pct_decimals}f}%" if pct is not None else "N/A"
     raw = label_text.strip()
     if raw:
-        try:
-            return raw.format(
-                delta=d_str,
-                pct=p_str,
-                ref=f"{ref_val:.{decimals}f}",
-                study=f"{study_val:.{decimals}f}",
-            )
-        except (KeyError, ValueError, IndexError):
-            return label_text
+        return (
+            label_text.replace("{delta}", d_str)
+            .replace("{pct}", p_str)
+            .replace("{ref}", f"{ref_val:.{decimals}f}")
+            .replace("{study}", f"{study_val:.{decimals}f}")
+        )
     if display_mode == "delta":
         return f"{axis_sym} = {d_str}"
     if display_mode == "pct":
@@ -300,9 +297,132 @@ class MarkupElement:
         return QtGui.QColor("#38BDF8") if is_dark else QtGui.QColor("#2563EB")
 
 
-class HLineElement(MarkupElement):
+class _AxisLineElement(MarkupElement):
+    _axis = "y"
+    _coord_attr = "y"
+
+    def __init__(
+        self,
+        axes,
+        value: float,
+        color: str | None = None,
+        linewidth: float = 0.75,
+        linestyle: str = "--",
+        alpha: float = 1.0,
+        show_label: bool = False,
+        decimals: int = 3,
+        label_text: str = "",
+    ):
+        super().__init__(axes, color=color, alpha=alpha)
+        setattr(self, self._coord_attr, float(value))
+        self.linewidth = float(linewidth)
+        self.linestyle = linestyle
+        self.show_label = bool(show_label)
+        self.decimals = int(decimals)
+        self.label_text = str(label_text)
+
+    @property
+    def _value(self) -> float:
+        return getattr(self, self._coord_attr)
+
+    def formatted_label(self) -> str:
+        return self.label_text.strip() or f"{self._coord_attr} = {self._value:.{self.decimals}f}"
+
+    def snapshot(self) -> dict:
+        return {
+            self._coord_attr: self._value,
+            "color": self.color,
+            "linewidth": self.linewidth,
+            "linestyle": self.linestyle,
+            "alpha": self.alpha,
+            "show_label": self.show_label,
+            "decimals": self.decimals,
+            "label_text": self.label_text,
+        }
+
+    def apply(self):
+        self._clear_artists()
+        is_horiz = self._axis == "y"
+        with self._preserve_axes_limits():
+            draw = self.axes.axhline if is_horiz else self.axes.axvline
+            line = draw(
+                self._value,
+                color=self.color,
+                linewidth=self.linewidth,
+                linestyle=self.linestyle,
+                alpha=self.alpha,
+                zorder=DEFAULT_MARKUP_ZORDER,
+            )
+            line._pc_markup = True
+            self.artists.append(line)
+            if self.show_label:
+                label = self.formatted_label()
+                pos = (0.99, self._value) if is_horiz else (self._value, 0.99)
+                transform = (
+                    self.axes.get_yaxis_transform()
+                    if is_horiz
+                    else self.axes.get_xaxis_transform()
+                )
+                txt = self.axes.text(
+                    *pos,
+                    label,
+                    transform=transform,
+                    ha="right" if is_horiz else "left",
+                    va="bottom" if is_horiz else "top",
+                    color=self.color,
+                    fontsize=8.5,
+                    alpha=self.alpha,
+                    parse_math=safe_parse_math(label, self.axes.figure),
+                    zorder=DEFAULT_MARKUP_ZORDER + 0.1,
+                )
+                self.artists.append(txt)
+        self._request_draw()
+
+    def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
+        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
+        if st is None:
+            return None
+        if self._axis == "y":
+            if not (st.ax_x0 - radius_px <= x_qt <= st.ax_x1 + radius_px):
+                return None
+            pt = data_to_qt(self.axes, 1.0, self._value, canvas_h, dpr)
+            if pt is None or not (st.ax_y0 - radius_px <= pt[1] <= st.ax_y1 + radius_px):
+                return None
+            dist = abs(y_qt - pt[1])
+        else:
+            if not (st.ax_y0 - radius_px <= y_qt <= st.ax_y1 + radius_px):
+                return None
+            pt = data_to_qt(self.axes, self._value, 1.0, canvas_h, dpr)
+            if pt is None or not (st.ax_x0 - radius_px <= pt[0] <= st.ax_x1 + radius_px):
+                return None
+            dist = abs(x_qt - pt[0])
+        return dist if dist <= radius_px else None
+
+    def paint_highlight(self, painter, canvas_h, dpr, is_dark):
+        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
+        if st is None:
+            return
+        if self._axis == "y":
+            pt = data_to_qt(self.axes, 1.0, self._value, canvas_h, dpr)
+            if pt is None or not (st.ax_y0 <= pt[1] <= st.ax_y1):
+                return
+            seg = QtCore.QLineF(st.ax_x0, pt[1], st.ax_x1, pt[1])
+        else:
+            pt = data_to_qt(self.axes, self._value, 1.0, canvas_h, dpr)
+            if pt is None or not (st.ax_x0 <= pt[0] <= st.ax_x1):
+                return
+            seg = QtCore.QLineF(pt[0], st.ax_y0, pt[0], st.ax_y1)
+        painter.save()
+        painter.setPen(QtGui.QPen(self._highlight_color(is_dark), 3.0))
+        painter.drawLine(seg)
+        painter.restore()
+
+
+class HLineElement(_AxisLineElement):
     kind = "hline"
     display_name = "Horizontal Line"
+    _axis = "y"
+    _coord_attr = "y"
 
     def __init__(
         self,
@@ -316,84 +436,17 @@ class HLineElement(MarkupElement):
         decimals: int = 3,
         label_text: str = "",
     ):
-        super().__init__(axes, color=color, alpha=alpha)
-        self.y = float(y)
-        self.linewidth = float(linewidth)
-        self.linestyle = linestyle
-        self.show_label = bool(show_label)
-        self.decimals = int(decimals)
-        self.label_text = str(label_text)
-
-    def formatted_label(self) -> str:
-        return self.label_text.strip() or f"y = {self.y:.{self.decimals}f}"
-
-    def snapshot(self) -> dict:
-        return {
-            "y": self.y,
-            "color": self.color,
-            "linewidth": self.linewidth,
-            "linestyle": self.linestyle,
-            "alpha": self.alpha,
-            "show_label": self.show_label,
-            "decimals": self.decimals,
-            "label_text": self.label_text,
-        }
-
-    def apply(self):
-        self._clear_artists()
-        with self._preserve_axes_limits():
-            line = self.axes.axhline(
-                self.y,
-                color=self.color,
-                linewidth=self.linewidth,
-                linestyle=self.linestyle,
-                alpha=self.alpha,
-                zorder=DEFAULT_MARKUP_ZORDER,
-            )
-            line._pc_markup = True
-            self.artists.append(line)
-            if self.show_label:
-                label = self.formatted_label()
-                txt = self.axes.text(
-                    0.99,
-                    self.y,
-                    label,
-                    transform=self.axes.get_yaxis_transform(),
-                    ha="right",
-                    va="bottom",
-                    color=self.color,
-                    fontsize=8.5,
-                    alpha=self.alpha,
-                    parse_math=safe_parse_math(label, self.axes.figure),
-                    zorder=DEFAULT_MARKUP_ZORDER + 0.1,
-                )
-                self.artists.append(txt)
-        self._request_draw()
-
-    def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
-        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
-        if st is None or not (st.ax_x0 - radius_px <= x_qt <= st.ax_x1 + radius_px):
-            return None
-        pt = data_to_qt(self.axes, 1.0, self.y, canvas_h, dpr)
-        if pt is None or not (st.ax_y0 - radius_px <= pt[1] <= st.ax_y1 + radius_px):
-            return None
-        dist = abs(y_qt - pt[1])
-        return dist if dist <= radius_px else None
-
-    def paint_highlight(self, painter, canvas_h, dpr, is_dark):
-        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
-        pt = data_to_qt(self.axes, 1.0, self.y, canvas_h, dpr)
-        if st is None or pt is None or not (st.ax_y0 <= pt[1] <= st.ax_y1):
-            return
-        painter.save()
-        painter.setPen(QtGui.QPen(self._highlight_color(is_dark), 3.0))
-        painter.drawLine(QtCore.QLineF(st.ax_x0, pt[1], st.ax_x1, pt[1]))
-        painter.restore()
+        super().__init__(
+            axes, y, color=color, linewidth=linewidth, linestyle=linestyle,
+            alpha=alpha, show_label=show_label, decimals=decimals, label_text=label_text,
+        )
 
 
-class VLineElement(MarkupElement):
+class VLineElement(_AxisLineElement):
     kind = "vline"
     display_name = "Vertical Line"
+    _axis = "x"
+    _coord_attr = "x"
 
     def __init__(
         self,
@@ -407,79 +460,10 @@ class VLineElement(MarkupElement):
         decimals: int = 3,
         label_text: str = "",
     ):
-        super().__init__(axes, color=color, alpha=alpha)
-        self.x = float(x)
-        self.linewidth = float(linewidth)
-        self.linestyle = linestyle
-        self.show_label = bool(show_label)
-        self.decimals = int(decimals)
-        self.label_text = str(label_text)
-
-    def formatted_label(self) -> str:
-        return self.label_text.strip() or f"x = {self.x:.{self.decimals}f}"
-
-    def snapshot(self) -> dict:
-        return {
-            "x": self.x,
-            "color": self.color,
-            "linewidth": self.linewidth,
-            "linestyle": self.linestyle,
-            "alpha": self.alpha,
-            "show_label": self.show_label,
-            "decimals": self.decimals,
-            "label_text": self.label_text,
-        }
-
-    def apply(self):
-        self._clear_artists()
-        with self._preserve_axes_limits():
-            line = self.axes.axvline(
-                self.x,
-                color=self.color,
-                linewidth=self.linewidth,
-                linestyle=self.linestyle,
-                alpha=self.alpha,
-                zorder=DEFAULT_MARKUP_ZORDER,
-            )
-            line._pc_markup = True
-            self.artists.append(line)
-            if self.show_label:
-                label = self.formatted_label()
-                txt = self.axes.text(
-                    self.x,
-                    0.99,
-                    label,
-                    transform=self.axes.get_xaxis_transform(),
-                    ha="left",
-                    va="top",
-                    color=self.color,
-                    fontsize=8.5,
-                    alpha=self.alpha,
-                    parse_math=safe_parse_math(label, self.axes.figure),
-                    zorder=DEFAULT_MARKUP_ZORDER + 0.1,
-                )
-                self.artists.append(txt)
-        self._request_draw()
-
-    def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
-        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
-        if st is None or not (st.ax_y0 - radius_px <= y_qt <= st.ax_y1 + radius_px):
-            return None
-        pt = data_to_qt(self.axes, self.x, 1.0, canvas_h, dpr)
-        if pt is None or not (st.ax_x0 - radius_px <= pt[0] <= st.ax_x1 + radius_px):
-            return None
-        dist = abs(x_qt - pt[0])
-        return dist if dist <= radius_px else None
-
-    def paint_highlight(self, painter, canvas_h, dpr, is_dark):
-        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
-        pt = data_to_qt(self.axes, self.x, 1.0, canvas_h, dpr)
-        if st is None or pt is None or not (st.ax_x0 <= pt[0] <= st.ax_x1):
-            return
-        painter.save()
-        painter.setPen(QtGui.QPen(self._highlight_color(is_dark), 3.0))
-        painter.drawLine(QtCore.QLineF(pt[0], st.ax_y0, pt[0], st.ax_y1))
-        painter.restore()
+        super().__init__(
+            axes, x, color=color, linewidth=linewidth, linestyle=linestyle,
+            alpha=alpha, show_label=show_label, decimals=decimals, label_text=label_text,
+        )
 
 
 class AxLineElement(MarkupElement):
@@ -811,10 +795,7 @@ class CalloutElement(MarkupElement):
         if not raw:
             return f"({xs}, {ys})"
         if "{x}" in raw or "{y}" in raw:
-            try:
-                return self.text.format(x=xs, y=ys)
-            except (KeyError, ValueError, IndexError):
-                return self.text
+            return self.text.replace("{x}", xs).replace("{y}", ys)
         return self.text
 
     def snapshot(self) -> dict:
