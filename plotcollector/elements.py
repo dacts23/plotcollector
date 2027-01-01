@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from contextlib import contextmanager
 import copy
 import math
@@ -569,7 +571,7 @@ class PolylineElement(MarkupElement):
         self.closed = bool(closed)
 
     def reposition_modes(self) -> list[tuple[str, str]]:
-        return [("move_vertex", "Move Vertex"), ("redraw", "Redraw")]
+        return [("move_vertex", "Move Vertex"), ("delete_vertex", "Delete Vertex"), ("redraw", "Redraw")]
 
     def snapshot(self) -> dict:
         return {
@@ -993,13 +995,20 @@ class TextElement(MarkupElement):
         return dist if dist <= radius_px else None
 
     def paint_highlight(self, painter, canvas_h, dpr, is_dark):
-        pt = data_to_qt(self.axes, self.pos[0], self.pos[1], canvas_h, dpr)
-        if pt is None:
-            return
+        rect = _text_artist_qt_rect(self.artists[0], canvas_h, dpr) if self.artists else None
+        if rect is None:
+            pt = data_to_qt(self.axes, self.pos[0], self.pos[1], canvas_h, dpr)
+            if pt is None:
+                return
+            n_lines = max(1, self.text.count("\n") + 1)
+            h = 18.0 * n_lines + 6.0
+            rect = QtCore.QRectF(pt[0] - 4.0, pt[1] - h + 4.0, 48.0, h)
+        else:
+            rect = rect.adjusted(-2.0, -2.0, 2.0, 2.0)
         painter.save()
         painter.setPen(QtGui.QPen(self._highlight_color(is_dark), 2.0, QtCore.Qt.PenStyle.DashLine))
         painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        painter.drawRect(QtCore.QRectF(pt[0] - 4.0, pt[1] - 20.0, 48.0, 24.0))
+        painter.drawRect(rect)
         painter.restore()
 
 
@@ -1239,21 +1248,70 @@ class MeasurementElement(MarkupElement):
 
 
 class MarkupStore:
-    def __init__(self):
+    _MAX_UNDO = 50
+
+    def __init__(self, on_change=None):
         self.elements: list[MarkupElement] = []
+        self._undo_stack: list[tuple[str, object]] = []
+        self._on_change = on_change
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def _notify(self):
+        if self._on_change is not None:
+            self._on_change()
+
+    def _push_undo(self, kind: str, payload):
+        self._undo_stack.append((kind, payload))
+        if len(self._undo_stack) > self._MAX_UNDO:
+            self._undo_stack.pop(0)
+
+    def push_snapshot(self, elem: MarkupElement, backup: dict | None = None):
+        self._push_undo("edit", (elem, backup if backup is not None else elem.snapshot()))
 
     def add(self, elem: MarkupElement):
         self.elements.append(elem)
+        self._notify()
 
     def remove(self, elem: MarkupElement):
-        if elem in self.elements:
-            self.elements.remove(elem)
+        changed = elem in self.elements
+        if changed:
+            idx = self.elements.index(elem)
+            self.elements.pop(idx)
+            self._push_undo("remove", [(idx, elem)])
         elem.remove()
+        if changed:
+            self._notify()
 
     def clear(self):
+        if self.elements:
+            self._push_undo("remove", list(enumerate(self.elements)))
         for elem in list(self.elements):
             elem.remove()
-        self.elements.clear()
+        if self.elements:
+            self.elements.clear()
+            self._notify()
+
+    def undo(self) -> bool:
+        if not self._undo_stack:
+            return False
+        kind, payload = self._undo_stack.pop()
+        if kind == "remove":
+            for idx, elem in sorted(payload, key=lambda pair: pair[0]):
+                if elem not in self.elements:
+                    self.elements.insert(min(idx, len(self.elements)), elem)
+                elem.apply()
+            self._notify()
+            return True
+        if kind == "edit":
+            elem, snap = payload
+            elem.restore(snap)
+            elem.apply()
+            self._notify()
+            return True
+        return False
 
     def hit_test(
         self, x_qt: float, y_qt: float, canvas_h: float, dpr: float, radius_px: float = 10.0
@@ -1269,3 +1327,5 @@ class MarkupStore:
 
     def release(self):
         self.elements.clear()
+        self._undo_stack.clear()
+        self._on_change = None

@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import sys
 
 import numpy as np
 from matplotlib.backends.qt_compat import QtCore, QtGui
 from matplotlib.collections import PathCollection
 
+from .theme import text_width
 from .spatial import (
     AxesSpatialCache,
     NO_LINE_STYLES,
@@ -147,8 +150,6 @@ class MagnifierOverlay(QtCore.QObject):
         self.center: QtCore.QPointF | None = None
         self.extra_painters: list = []
         self._last_dirty: QtCore.QRect | None = None
-        self._cursor_hidden = False
-        self._saved_cursor: QtGui.QCursor | None = None
         self._spatial = AxesSpatialCache(on_ready=self._emit_index_ready)
         self._index_ready.connect(
             self._handle_index_ready, QtCore.Qt.ConnectionType.QueuedConnection
@@ -194,34 +195,9 @@ class MagnifierOverlay(QtCore.QObject):
         if update_rect is not None:
             self._canvas.update(update_rect)
 
-    def _hide_cursor(self):
-        if self._on_state_change is not None:
-            return
-        if self._cursor_hidden or self._canvas is None:
-            return
-        if self._canvas.testAttribute(QtCore.Qt.WidgetAttribute.WA_SetCursor):
-            self._saved_cursor = QtGui.QCursor(self._canvas.cursor())
-        else:
-            self._saved_cursor = None
-        self._canvas.setCursor(QtCore.Qt.CursorShape.BlankCursor)
-        self._cursor_hidden = True
-
-    def _restore_cursor(self):
-        if self._on_state_change is not None:
-            return
-        if not self._cursor_hidden or self._canvas is None:
-            return
-        if self._saved_cursor is not None:
-            self._canvas.setCursor(self._saved_cursor)
-        else:
-            self._canvas.unsetCursor()
-        self._saved_cursor = None
-        self._cursor_hidden = False
-
     def activate(self, pos: QtCore.QPointF):
         self.center = QtCore.QPointF(pos)
         self.active = True
-        self._hide_cursor()
         self._notify_state_change()
         self._repaint_dirty(self.center)
 
@@ -229,7 +205,6 @@ class MagnifierOverlay(QtCore.QObject):
         was_active = self.active
         self.active = False
         self.center = None
-        self._restore_cursor()
         if was_active:
             self._notify_state_change()
         if was_active or self._last_dirty is not None:
@@ -709,12 +684,7 @@ class MagnifierOverlay(QtCore.QObject):
         font.setBold(True)
         painter.setFont(font)
         fm = QtGui.QFontMetrics(font)
-        text_w = (
-            fm.horizontalAdvance(label)
-            if hasattr(fm, "horizontalAdvance")
-            else fm.width(label)
-        )
-        pill_w = max(32.0, float(text_w) + 12.0)
+        pill_w = max(32.0, text_width(fm, label) + 12.0)
         pill_h = 18.0
         pill_y = cy + radius - pill_h - 8.0
         pill_y = min(pill_y, canvas_h - pill_h - 4.0)

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import replace
 import math
 
@@ -6,6 +8,7 @@ from matplotlib.backends.qt_compat import QtCore, QtGui
 
 from .snap import SnapResult, cycle_snap_mode, find_snap
 from .spatial import ScaleTransform, axes_at_point, plot_is_dark
+from .theme import text_width
 
 _SNAP_LABELS = {
     "intersection": "Intersection",
@@ -94,12 +97,6 @@ def _draw_snap_glyph(
         painter.setPen(QtGui.QPen(color, fg_width))
         painter.drawPolygon(poly)
     painter.restore()
-
-
-def _text_width(fm: QtGui.QFontMetrics, text: str) -> float:
-    return float(
-        fm.horizontalAdvance(text) if hasattr(fm, "horizontalAdvance") else fm.width(text)
-    )
 
 
 class ToolOverlay(QtCore.QObject):
@@ -436,11 +433,11 @@ class ToolOverlay(QtCore.QObject):
             coord = snap.format_coord()
             status_text = f"Locked: {label}  ({coord})" if coord else f"Locked: {label}"
 
-        badge_w = (_text_width(fm_badge, badge_text) + 14.0) if badge_text else 0.0
-        header_w = _text_width(fm_title, self.tool_name) + (14.0 + badge_w if badge_text else 0.0)
-        body_w = _text_width(fm_body, self.instruction)
-        status_w = _text_width(fm_body, status_text) if status_text else 0.0
-        hint_w = _text_width(fm_body, hint_text)
+        badge_w = (text_width(fm_badge, badge_text) + 14.0) if badge_text else 0.0
+        header_w = text_width(fm_title, self.tool_name) + (14.0 + badge_w if badge_text else 0.0)
+        body_w = text_width(fm_body, self.instruction)
+        status_w = text_width(fm_body, status_text) if status_text else 0.0
+        hint_w = text_width(fm_body, hint_text)
 
         pad_x = 12.0
         pad_y = 10.0

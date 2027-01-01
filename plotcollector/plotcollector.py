@@ -17,6 +17,7 @@ from .theme import (
     build_stylesheet,
     make_svg_icon,
     make_svg_pixmap,
+    text_width,
 )
 
 from .tools import ToolController
@@ -422,7 +423,16 @@ class _FigureCanvas(FigureCanvasQTAgg):
                 painter = QtGui.QPainter(self)
                 try:
                     painter.eraseRect(event.rect())
-                    painter.drawImage(QtCore.QPoint(0, 0), image)
+                    dpr = self.device_pixel_ratio
+                    dirty = event.rect().intersected(self.rect())
+                    if not dirty.isEmpty():
+                        src = QtCore.QRectF(
+                            dirty.x() * dpr,
+                            dirty.y() * dpr,
+                            dirty.width() * dpr,
+                            dirty.height() * dpr,
+                        )
+                        painter.drawImage(QtCore.QRectF(dirty), image, src)
                     self._draw_rect_callback(painter)
                     if self.tool_overlay.active:
                         self.tool_overlay.paint(
@@ -715,12 +725,7 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
                 badge_font.setWeight(_FONT_WEIGHT.Medium)
                 fm = QtGui.QFontMetrics(badge_font)
                 count_text = str(count)
-                text_w = (
-                    fm.horizontalAdvance(count_text)
-                    if hasattr(fm, "horizontalAdvance")
-                    else fm.width(count_text)
-                )
-                badge_w = max(22, text_w + 12)
+                badge_w = max(22, int(text_width(fm, count_text)) + 12)
                 badge_rect = QtCore.QRect(
                     rect.right() - badge_w - 4, rect.center().y() - 9, badge_w, 18
                 )
@@ -1371,7 +1376,8 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_customize.setIcon(make_svg_icon("customize", icon_color, 15))
         self._btn_save.setIcon(make_svg_icon("save", icon_color, 15))
         self._btn_copy.setIcon(make_svg_icon("copy", icon_color, 15))
-        self._btn_clear_markup.setIcon(make_svg_icon("trash", icon_color, 15))
+        self._clear_btn_state = None
+        self._sync_clear_markup_btn()
         self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color, 15))
         self._btn_theme.setIcon(
             make_svg_icon("moon" if theme_name == "light" else "sun", icon_color, 15)
@@ -1556,7 +1562,6 @@ class _Viewer(QtWidgets.QMainWindow):
         if ctrl.mode == "reposition":
             ctrl.cancel()
         canvas.flush_resize()
-        canvas.draw()
         buf = io.BytesIO()
         canvas.figure.savefig(
             buf,
@@ -1594,8 +1599,11 @@ class _Viewer(QtWidgets.QMainWindow):
     def _call_mpl(self, method_name):
         if self._current_page is None:
             return
+        ctrl = self._current_page.canvas.tool_controller
         if method_name in ("pan", "zoom") and self._current_page.canvas.tool_overlay.active:
-            self._current_page.canvas.tool_controller.cancel()
+            ctrl.cancel()
+        elif method_name == "save_figure" and ctrl.mode == "reposition":
+            ctrl.cancel()
         self._current_page.canvas.flush_resize()
         method = getattr(self._current_page.toolbar, method_name, None)
         if method is not None:
@@ -1641,9 +1649,25 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_snap.blockSignals(blocked)
         self._sync_toolbar_button(self._btn_snap)
         has_page = self._current_page is not None
-        for btn in (self._btn_copy, self._btn_clear_markup):
-            btn.setEnabled(has_page)
-            self._sync_toolbar_button(btn)
+        self._btn_copy.setEnabled(has_page)
+        self._sync_toolbar_button(self._btn_copy)
+        self._sync_clear_markup_btn()
+
+    def _sync_clear_markup_btn(self):
+        has_markup = (
+            self._current_page is not None
+            and bool(self._current_page.canvas.tool_controller.store.elements)
+        )
+        self._btn_clear_markup.setEnabled(has_markup)
+        state = (self._theme, has_markup)
+        if getattr(self, "_clear_btn_state", None) != state:
+            self._clear_btn_state = state
+            if has_markup:
+                color = "#F87171" if self._theme == "dark" else "#DC2626"
+            else:
+                color = self._theme_colors.get("text_muted", "#94A3B8")
+            self._btn_clear_markup.setIcon(make_svg_icon("trash", color, 15))
+        self._sync_toolbar_button(self._btn_clear_markup)
 
     def _update_coord_label_from_snap(self, snap):
         if snap is None:
@@ -1730,6 +1754,19 @@ class _Viewer(QtWidgets.QMainWindow):
             overlay = self._current_page.canvas.tool_overlay
             controller = self._current_page.canvas.tool_controller
             key = event.key()
+            if (
+                not self._search_input.hasFocus()
+                and controller.mode != "reposition"
+                and event.matches(QtGui.QKeySequence.StandardKey.Undo)
+                and controller.store.can_undo
+            ):
+                if etype == QtCore.QEvent.Type.ShortcutOverride:
+                    event.accept()
+                    return True
+                if controller.store.undo():
+                    self._current_page.canvas.update()
+                    self._coord_lbl.setText("Undone")
+                    return True
             if (
                 not overlay.active
                 and not self._search_input.hasFocus()

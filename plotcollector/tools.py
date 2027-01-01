@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
@@ -49,7 +51,7 @@ class _MplLabelSpriteCache:
     _MAX_H = 1024
     _THROTTLE_S = 0.033
 
-    def __init__(self, on_flush=None):
+    def __init__(self, on_flush=None, parent=None):
         self._cache: OrderedDict[tuple, _LabelSprite] = OrderedDict()
         self._renderer: RendererAgg | None = None
         self._renderer_dpi: float = 0.0
@@ -58,7 +60,7 @@ class _MplLabelSpriteCache:
         self._dirty_slice: tuple[int, int, int, int] | None = None
         self._last_render_t: float = 0.0
         self._last_throttle_sprite: dict[str, _LabelSprite] = {}
-        self._flush_timer = QtCore.QTimer()
+        self._flush_timer = QtCore.QTimer(parent)
         self._flush_timer.setSingleShot(True)
         self._flush_timer.setInterval(35)
         if on_flush is not None:
@@ -277,7 +279,7 @@ class ToolController(QtCore.QObject):
     def __init__(self, canvas, parent=None):
         super().__init__(parent)
         self._canvas = canvas
-        self.store = MarkupStore()
+        self.store = MarkupStore(on_change=self.modeChanged.emit)
         self.mode: str | None = None
         self._points: list[tuple[float, float]] = []
         self._anchor_axes = None
@@ -290,7 +292,8 @@ class ToolController(QtCore.QObject):
         self._in_cancel = False
         self._last_preview_snap_key = None
         self._sprite_cache = _MplLabelSpriteCache(
-            on_flush=lambda: self._canvas.update() if self._canvas is not None else None
+            on_flush=canvas.update if canvas is not None else None,
+            parent=canvas,
         )
 
         overlay = getattr(canvas, "tool_overlay", None)
@@ -368,6 +371,7 @@ class ToolController(QtCore.QObject):
             "move_label": "Click new position for callout label",
             "move_anchor": "Click new anchor point for callout",
             "move_vertex": "Click near a vertex to pick it, then click its new location",
+            "delete_vertex": "Click near a vertex to delete it (Ctrl+Z to undo)",
             "redraw": "Click new vertices \u00b7 Enter or double-click to finish",
             "move_bar": "Click to position dimension bar",
             "move_ref": "Click new reference point (Pt 1)",
@@ -411,6 +415,11 @@ class ToolController(QtCore.QObject):
             finally:
                 self._in_cancel = False
         self.modeChanged.emit()
+
+    def _finish_reposition_edit(self, elem: MarkupElement):
+        if self._reposition_backup is not None and elem.snapshot() != self._reposition_backup:
+            self.store.push_snapshot(elem, self._reposition_backup)
+        self._finish_tool()
 
     def on_overlay_deactivated(self):
         if self._in_cancel or self.mode is None:
@@ -474,15 +483,28 @@ class ToolController(QtCore.QObject):
                 yd = lock_val
         return ax, xd, yd
 
-    def on_mouse_move(self, pos_qt: QtCore.QPointF):
-        if self.mode != "edit" or self._canvas is None:
-            return
-        hit = self.store.hit_test(
+    def _hit_test(self, pos_qt: QtCore.QPointF) -> MarkupElement | None:
+        if self._canvas is None:
+            return None
+        return self.store.hit_test(
             float(pos_qt.x()),
             float(pos_qt.y()),
             float(self._canvas.height()),
             float(self._canvas.device_pixel_ratio),
         )
+
+    def _nearest_vertex(self, elem: PolylineElement, pos_qt: QtCore.QPointF) -> int:
+        return elem.nearest_vertex_index(
+            float(pos_qt.x()),
+            float(pos_qt.y()),
+            float(self._canvas.height()),
+            float(self._canvas.device_pixel_ratio),
+        )
+
+    def on_mouse_move(self, pos_qt: QtCore.QPointF):
+        if self.mode != "edit" or self._canvas is None:
+            return
+        hit = self._hit_test(pos_qt)
         if hit is not self._hovered_element:
             self._hovered_element = hit
             self._canvas.update()
@@ -494,14 +516,19 @@ class ToolController(QtCore.QObject):
             self._finish_tool()
             return True
 
+        if kind == "delete_vertex" and isinstance(elem, PolylineElement):
+            if len(elem.points) <= 2:
+                self._restore_reposition()
+                self._finish_tool()
+                return True
+            elem.points.pop(self._nearest_vertex(elem, pos_qt))
+            elem.apply()
+            self._finish_reposition_edit(elem)
+            return True
+
         if kind == "move_vertex" and isinstance(elem, PolylineElement):
             if self._reposition_vertex_idx is None:
-                self._reposition_vertex_idx = elem.nearest_vertex_index(
-                    float(pos_qt.x()),
-                    float(pos_qt.y()),
-                    float(self._canvas.height()),
-                    float(self._canvas.device_pixel_ratio),
-                )
+                self._reposition_vertex_idx = self._nearest_vertex(elem, pos_qt)
                 self._set_instruction(
                     f"Vertex {self._reposition_vertex_idx + 1} selected \u00b7 Click new position"
                 )
@@ -511,7 +538,7 @@ class ToolController(QtCore.QObject):
                 _ax, xd, yd = resolved
                 elem.points[self._reposition_vertex_idx] = (xd, yd)
                 elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
             return True
 
         resolved = self.resolve_point(pos_qt, lock_axes=elem.axes)
@@ -529,13 +556,13 @@ class ToolController(QtCore.QObject):
         if kind == "move_label" and isinstance(elem, CalloutElement):
             elem.text_pos = (xd, yd)
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
             return True
 
         if kind == "move_anchor" and isinstance(elem, CalloutElement):
             elem.anchor = (xd, yd)
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
             return True
 
         if isinstance(elem, MeasurementElement):
@@ -546,25 +573,25 @@ class ToolController(QtCore.QObject):
             elif kind == "move_study":
                 elem.study = (xd, yd)
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
             return True
 
         if isinstance(elem, HLineElement):
             elem.y = yd
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
         elif isinstance(elem, VLineElement):
             elem.x = xd
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
         elif isinstance(elem, PointElement):
             elem.x, elem.y = xd, yd
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
         elif isinstance(elem, TextElement):
             elem.pos = (xd, yd)
             elem.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(elem)
         elif isinstance(elem, AxLineElement):
             if not self._points:
                 self._points.append((xd, yd))
@@ -573,7 +600,7 @@ class ToolController(QtCore.QObject):
                 elem.p1 = self._points[0]
                 elem.p2 = (xd, yd)
                 elem.apply()
-                self._finish_tool()
+                self._finish_reposition_edit(elem)
         else:
             self._finish_tool()
         return True
@@ -583,12 +610,7 @@ class ToolController(QtCore.QObject):
             return False
 
         if self.mode == "edit":
-            hit = self.store.hit_test(
-                float(pos_qt.x()),
-                float(pos_qt.y()),
-                float(self._canvas.height()),
-                float(self._canvas.device_pixel_ratio),
-            )
+            hit = self._hit_test(pos_qt)
             if hit is not None:
                 self._hovered_element = None
                 self.open_editor(hit)
@@ -620,14 +642,15 @@ class ToolController(QtCore.QObject):
         elif self.mode == "text":
             elem = TextElement(ax, (xd, yd))
             elem.apply()
-            self.store.add(elem)
             self._finish_tool()
             dlg = ElementEditorDialog(elem, parent=self._canvas)
             dlg.exec()
-            if dlg.action == "cancel" or dlg.action == "delete":
-                self.store.remove(elem)
-            elif dlg.action == "reposition" and dlg.reposition_mode:
-                self.start_reposition(elem, dlg.reposition_mode)
+            if dlg.action in ("cancel", "delete"):
+                elem.remove()
+            else:
+                self.store.add(elem)
+                if dlg.action == "reposition" and dlg.reposition_mode:
+                    self.start_reposition(elem, dlg.reposition_mode)
         elif self.mode == "axline":
             if not self._points:
                 self._anchor_axes = ax
@@ -688,7 +711,7 @@ class ToolController(QtCore.QObject):
         if self.mode == "reposition" and isinstance(self._reposition_target, PolylineElement):
             self._reposition_target.points = pts
             self._reposition_target.apply()
-            self._finish_tool()
+            self._finish_reposition_edit(self._reposition_target)
             return True
         elem = PolylineElement(self._anchor_axes, pts)
         elem.apply()
@@ -719,14 +742,29 @@ class ToolController(QtCore.QObject):
         return False
 
     def open_editor(self, element: MarkupElement):
+        backup = element.snapshot()
         dlg = ElementEditorDialog(element, parent=self._canvas)
         dlg.exec()
+        if dlg.action in ("ok", "reposition") and element.snapshot() != backup:
+            self.store.push_snapshot(element, backup)
         if dlg.action == "delete":
             self.store.remove(element)
         elif dlg.action == "reposition" and dlg.reposition_mode:
             self.start_reposition(element, dlg.reposition_mode)
         if self._canvas is not None:
             self._canvas.update()
+
+    def _confirm_remove(self, element: MarkupElement):
+        reply = QtWidgets.QMessageBox.question(
+            self._canvas,
+            "Delete Element",
+            f"Delete this {element.display_name.lower()}?",
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+            self.store.remove(element)
 
     def build_context_menu(self, pos_qt: QtCore.QPointF, parent=None) -> QtWidgets.QMenu:
         menu = QtWidgets.QMenu(parent)
@@ -747,26 +785,24 @@ class ToolController(QtCore.QObject):
             act_cancel.triggered.connect(self.cancel)
             menu.addSeparator()
 
-        hit = (
-            self.store.hit_test(
-                float(pos_qt.x()),
-                float(pos_qt.y()),
-                float(self._canvas.height()),
-                float(self._canvas.device_pixel_ratio),
-            )
-            if self._canvas is not None
-            else None
-        )
+        hit = self._hit_test(pos_qt)
         if hit is not None:
             act_edit = menu.addAction(_icon("edit"), "Edit\u2026")
             act_edit.triggered.connect(lambda _c=False, e=hit: self.open_editor(e))
             for mode_key, label in hit.reposition_modes():
-                act_rep = menu.addAction(_icon("move"), label)
+                if (
+                    mode_key == "delete_vertex"
+                    and isinstance(hit, PolylineElement)
+                    and len(hit.points) <= 2
+                ):
+                    continue
+                icon_obj = _icon("delete_vertex") if mode_key == "delete_vertex" else _icon("move")
+                act_rep = menu.addAction(icon_obj, label)
                 act_rep.triggered.connect(
                     lambda _c=False, e=hit, mk=mode_key: self.start_reposition(e, mk)
                 )
             act_del = menu.addAction(_icon("trash", danger), "Delete")
-            act_del.triggered.connect(lambda _c=False, e=hit: self.store.remove(e))
+            act_del.triggered.connect(lambda _c=False, e=hit: self._confirm_remove(e))
             menu.addSeparator()
 
         const_menu = menu.addMenu(_icon("construction"), "Construction")
@@ -799,11 +835,6 @@ class ToolController(QtCore.QObject):
         menu.addSeparator()
         act_edit_mode = menu.addAction(_icon("select"), "Edit")
         act_edit_mode.triggered.connect(lambda: self.start_tool("edit"))
-
-        if self.store.elements:
-            menu.addSeparator()
-            act_clear = menu.addAction(_icon("trash", danger), "Clear All")
-            act_clear.triggered.connect(self.store.clear)
 
         return menu
 
@@ -937,6 +968,18 @@ class ToolController(QtCore.QObject):
                 p1_qt = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
                 if p1_qt is not None:
                     self._draw_ghost_marker(painter, p1_qt[0], p1_qt[1], "o", 5.0, gc, pt_to_px=pt_to_px)
+            elif isinstance(elem, PolylineElement) and rk == "delete_vertex":
+                vi = elem.nearest_vertex_index(tx, ty, canvas_h, dpr)
+                if 0 <= vi < len(elem.points):
+                    vq = data_to_qt(ax, elem.points[vi][0], elem.points[vi][1], canvas_h, dpr)
+                    if vq is not None:
+                        del_col = QtGui.QColor("#F87171") if is_dark else QtGui.QColor("#DC2626")
+                        painter.setPen(QtGui.QPen(del_col, 2.0))
+                        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                        hr = max(6.0, 0.5 * elem.markersize * pt_to_px + 3.0)
+                        painter.drawEllipse(QtCore.QPointF(vq[0], vq[1]), hr, hr)
+                        painter.drawLine(QtCore.QLineF(vq[0] - 4.0, vq[1] - 4.0, vq[0] + 4.0, vq[1] + 4.0))
+                        painter.drawLine(QtCore.QLineF(vq[0] - 4.0, vq[1] + 4.0, vq[0] + 4.0, vq[1] - 4.0))
             elif isinstance(elem, PolylineElement) and rk == "move_vertex":
                 if self._reposition_vertex_idx is None:
                     vi = elem.nearest_vertex_index(tx, ty, canvas_h, dpr)

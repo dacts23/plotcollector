@@ -76,9 +76,16 @@ SVG_PATHS = {
     "select": '<path d="M5 3l14 9-6 1.5L9.5 20z"/>',
     "move": '<polyline points="9 5 12 2 15 5"/><polyline points="9 19 12 22 15 19"/><polyline points="5 9 2 12 5 15"/><polyline points="19 9 22 12 19 15"/><line x1="12" y1="2" x2="12" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',
     "trash": '<polyline points="3 6 5 6 21 6"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>',
+    "delete_vertex": '<line x1="3" y1="16" x2="9.5" y2="12"/><line x1="14.5" y1="12" x2="21" y2="16"/><circle cx="12" cy="11" r="2.5"/><line x1="17" y1="4" x2="21" y2="8"/><line x1="21" y1="4" x2="17" y2="8"/>',
     "check": '<polyline points="20 6 9 17 4 12"/>',
     "close": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
 }
+
+def text_width(fm, text):
+    return float(
+        fm.horizontalAdvance(text) if hasattr(fm, "horizontalAdvance") else fm.width(text)
+    )
+
 
 def make_svg_pixmap(name, color, size=16):
     svg = (

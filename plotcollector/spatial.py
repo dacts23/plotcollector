@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
@@ -84,6 +86,7 @@ def _sample_2d(arr, row: int, col: int) -> float:
     return 0.0 if not math.isfinite(val) else val
 
 
+# shortcut: samples 3 indices (0, mid, last) for O(1) checks; replace artist if interior points change.
 def _xy_fingerprint(x, y, n: int):
     if n == 0:
         return (0,)

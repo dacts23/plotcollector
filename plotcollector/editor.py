@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+import math
+
 from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 from .elements import (
@@ -12,6 +17,266 @@ from .elements import (
 from .spatial import color_luminance
 
 
+def _is_header_row(row: list[str]) -> bool:
+    cells = row[:2] if len(row) >= 2 else row[:1]
+    return bool(cells) and all(c[:1].isalpha() for c in cells)
+
+
+def _parse_clipboard_table(text: str) -> list[list[str]]:
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    sample = lines[0]
+    if "\t" in sample:
+        delim = "\t"
+    elif ";" in sample:
+        delim = ";"
+    elif "," in sample:
+        delim = ","
+    else:
+        delim = None
+    rows = [[c.strip() for c in (ln.split(delim) if delim else ln.split())] for ln in lines]
+    if rows and _is_header_row(rows[0]):
+        rows = rows[1:]
+    return rows
+
+
+def _fmt_coord(val: float) -> str:
+    return repr(float(val))
+
+
+class PolylinePointsDialog(QtWidgets.QDialog):
+    def __init__(self, element: MarkupElement, parent=None):
+        super().__init__(parent)
+        self.element = element
+        self._backup = list(element.points)
+        self._loading = False
+
+        self.setWindowTitle("Polyline Coordinates")
+        self.resize(420, 400)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(4)
+        btn_add = QtWidgets.QPushButton("+ Row")
+        btn_ins = QtWidgets.QPushButton("Insert")
+        btn_del = QtWidgets.QPushButton("\u2212 Row")
+        btn_copy = QtWidgets.QPushButton("Copy")
+        btn_paste = QtWidgets.QPushButton("Paste")
+        btn_add.clicked.connect(lambda: self._insert_row(at_end=True))
+        btn_ins.clicked.connect(lambda: self._insert_row(at_end=False))
+        btn_del.clicked.connect(self._delete_rows)
+        btn_copy.clicked.connect(self.copy_selection)
+        btn_paste.clicked.connect(self._paste_from_clipboard)
+        for b in (btn_add, btn_ins, btn_del, btn_copy, btn_paste):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        root.addLayout(bar)
+
+        self.table = QtWidgets.QTableWidget(0, 2, self)
+        self.table.setHorizontalHeaderLabels(["X", "Y"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.installEventFilter(self)
+        self.table.itemChanged.connect(self._on_item_changed)
+        root.addWidget(self.table, 1)
+
+        self._status_lbl = QtWidgets.QLabel()
+        self._status_lbl.setStyleSheet("color: #64748B; font-size: 11px;")
+        root.addWidget(self._status_lbl)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._ok)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._populate(self._backup)
+        self._update_status(len(self._backup), 0)
+
+    def eventFilter(self, watched, event):
+        if watched is self.table and event.type() == QtCore.QEvent.Type.KeyPress:
+            if event.matches(QtGui.QKeySequence.StandardKey.Copy):
+                self.copy_selection()
+                return True
+            if event.matches(QtGui.QKeySequence.StandardKey.Paste):
+                self._paste_from_clipboard()
+                return True
+            if event.key() in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace):
+                self._clear_selected_cells()
+                return True
+        return super().eventFilter(watched, event)
+
+    @contextmanager
+    def _muted(self):
+        self._loading = True
+        try:
+            yield
+        finally:
+            self._loading = False
+
+    def _populate(self, points: list[tuple[float, float]]):
+        with self._muted():
+            self.table.setRowCount(len(points))
+            for r, (x, y) in enumerate(points):
+                self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(_fmt_coord(x)))
+                self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(_fmt_coord(y)))
+
+    def _set_cell(self, r: int, c: int, text: str):
+        item = self.table.item(r, c)
+        if item is None:
+            item = QtWidgets.QTableWidgetItem()
+            self.table.setItem(r, c, item)
+        item.setText(text)
+
+    def _insert_row(self, at_end: bool = False):
+        r = self.table.rowCount() if at_end else self.table.currentRow()
+        if r < 0:
+            r = self.table.rowCount()
+        with self._muted():
+            self.table.insertRow(r)
+            self._set_cell(r, 0, "")
+            self._set_cell(r, 1, "")
+        self.table.setCurrentCell(r, 0)
+        if at_end:
+            self.table.editItem(self.table.item(r, 0))
+
+    def _delete_rows(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        if not rows:
+            cur = self.table.currentRow()
+            if cur >= 0:
+                rows = [cur]
+        if not rows:
+            return
+        with self._muted():
+            for r in rows:
+                self.table.removeRow(r)
+        self._sync_to_element()
+
+    def _clear_selected_cells(self):
+        items = self.table.selectedItems()
+        if not items:
+            return
+        with self._muted():
+            for item in items:
+                item.setText("")
+        self._sync_to_element()
+
+    def copy_selection(self) -> str:
+        ranges = self.table.selectedRanges()
+        if ranges:
+            r0 = min(rng.topRow() for rng in ranges)
+            r1 = max(rng.bottomRow() for rng in ranges)
+            c0 = min(rng.leftColumn() for rng in ranges)
+            c1 = max(rng.rightColumn() for rng in ranges)
+        else:
+            r0, r1 = 0, self.table.rowCount() - 1
+            c0, c1 = 0, 1
+        lines = []
+        for r in range(r0, r1 + 1):
+            vals = []
+            for c in range(c0, c1 + 1):
+                item = self.table.item(r, c)
+                vals.append(item.text() if item is not None else "")
+            lines.append("\t".join(vals))
+        tsv = "\n".join(lines)
+        QtWidgets.QApplication.clipboard().setText(tsv)
+        return tsv
+
+    def _paste_from_clipboard(self):
+        self.paste_text(QtWidgets.QApplication.clipboard().text())
+
+    def paste_text(self, text: str) -> int:
+        rows = _parse_clipboard_table(text)
+        if not rows:
+            return 0
+        ranges = self.table.selectedRanges()
+        if ranges:
+            start_r = min(rng.topRow() for rng in ranges)
+            start_c = min(rng.leftColumn() for rng in ranges)
+        else:
+            start_r = max(0, self.table.currentRow())
+            start_c = max(0, self.table.currentColumn())
+        if len(rows[0]) >= 2:
+            start_c = 0
+        needed = start_r + len(rows)
+        with self._muted():
+            if needed > self.table.rowCount():
+                self.table.setRowCount(needed)
+            for dr, row in enumerate(rows):
+                for dc, val in enumerate(row):
+                    col = start_c + dc
+                    if col < 2:
+                        self._set_cell(start_r + dr, col, val)
+        self._sync_to_element()
+        return len(rows)
+
+    def _collect_points(self) -> tuple[list[tuple[float, float]], int]:
+        pts: list[tuple[float, float]] = []
+        invalid = 0
+        for r in range(self.table.rowCount()):
+            ix = self.table.item(r, 0)
+            iy = self.table.item(r, 1)
+            sx = ix.text().strip() if ix is not None else ""
+            sy = iy.text().strip() if iy is not None else ""
+            if not sx and not sy:
+                continue
+            try:
+                vx, vy = float(sx), float(sy)
+                if not (math.isfinite(vx) and math.isfinite(vy)):
+                    raise ValueError
+                pts.append((vx, vy))
+            except ValueError:
+                invalid += 1
+        return pts, invalid
+
+    def _update_status(self, valid_count: int, invalid_count: int):
+        if valid_count < 2:
+            self._status_lbl.setStyleSheet("color: #DC2626; font-size: 11px;")
+            self._status_lbl.setText("Need at least 2 valid (X, Y) rows")
+        elif invalid_count:
+            self._status_lbl.setStyleSheet("color: #D97706; font-size: 11px;")
+            self._status_lbl.setText(
+                f"{valid_count} points \u00b7 ignored {invalid_count} invalid/incomplete row{'s' if invalid_count != 1 else ''}"
+            )
+        else:
+            self._status_lbl.setStyleSheet("color: #64748B; font-size: 11px;")
+            self._status_lbl.setText(f"{valid_count} points \u00b7 Ctrl+C / Ctrl+V Excel compatible")
+
+    def _on_item_changed(self, _item):
+        if not self._loading:
+            self._sync_to_element()
+
+    def _sync_to_element(self):
+        pts, invalid = self._collect_points()
+        self._update_status(len(pts), invalid)
+        if len(pts) >= 2:
+            self.element.points = pts
+            self.element.apply()
+
+    def _ok(self):
+        pts, invalid = self._collect_points()
+        self._update_status(len(pts), invalid)
+        if len(pts) < 2:
+            return
+        self.element.points = pts
+        self.element.apply()
+        self.accept()
+
+    def reject(self):
+        self.element.points = list(self._backup)
+        self.element.apply()
+        super().reject()
+
+
 class ElementEditorDialog(QtWidgets.QDialog):
     def __init__(self, element: MarkupElement, parent=None):
         super().__init__(parent)
@@ -19,6 +284,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
         self._backup = element.snapshot()
         self.action: str = "cancel"
         self.reposition_mode: str | None = None
+        self._delete_vertex_btn: QtWidgets.QPushButton | None = None
 
         self.setWindowTitle(f"Edit {element.display_name}")
         self.setMinimumWidth(380)
@@ -256,11 +522,20 @@ class ElementEditorDialog(QtWidgets.QDialog):
                     grid.setColumnStretch(4, 1)
                 pos_lay.addLayout(grid)
 
-            if rep_modes:
+            if rep_modes or element.kind == "polyline":
                 btn_row = QtWidgets.QHBoxLayout()
                 btn_row.setSpacing(6)
+                if element.kind == "polyline":
+                    tbl_btn = QtWidgets.QPushButton("Coordinates\u2026")
+                    tbl_btn.clicked.connect(self._open_polyline_table)
+                    btn_row.addWidget(tbl_btn)
+                    self._coords_btn = tbl_btn
                 for mode_key, label in rep_modes:
                     btn = QtWidgets.QPushButton(label)
+                    if mode_key == "delete_vertex":
+                        self._delete_vertex_btn = btn
+                        btn.setEnabled(len(element.points) > 2)
+                        btn.setToolTip("Polyline needs at least 2 vertices")
                     btn.clicked.connect(lambda _checked=False, mk=mode_key: self._reposition(mk))
                     btn_row.addWidget(btn)
                 btn_row.addStretch(1)
@@ -493,6 +768,12 @@ class ElementEditorDialog(QtWidgets.QDialog):
     def _set(self, field: str, value):
         setattr(self.element, field, value)
         self.element.apply()
+
+    def _open_polyline_table(self):
+        dlg = PolylinePointsDialog(self.element, parent=self)
+        dlg.exec()
+        if self._delete_vertex_btn is not None:
+            self._delete_vertex_btn.setEnabled(len(self.element.points) > 2)
 
     def _reposition(self, mode_key: str):
         self.action = "reposition"

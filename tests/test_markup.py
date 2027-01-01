@@ -15,7 +15,7 @@ import pytest
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from plotcollector import plotcollector as pc
-from plotcollector.editor import ElementEditorDialog
+from plotcollector.editor import ElementEditorDialog, PolylinePointsDialog
 from plotcollector.elements import (
     AxLineElement,
     CalloutElement,
@@ -791,6 +791,21 @@ def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch)
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
 
+    def _is_reddish(act_or_icon):
+        icon = act_or_icon.icon() if hasattr(act_or_icon, "icon") else act_or_icon
+        img = icon.pixmap(16, 16).toImage()
+        reds = []
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 16:
+                    reds.append(c.red() - c.green())
+        return bool(reds) and (sum(reds) / len(reds)) > 60
+
+    # Initially no artists -> top-bar trashcan is disabled and gray
+    assert viewer._btn_clear_markup.isEnabled() is False
+    assert _is_reddish(viewer._btn_clear_markup) is False
+
     hl = HLineElement(ax, 5.0)
     tx = TextElement(ax, (2.0, 8.0), text="Keep me")
     hl.apply()
@@ -799,6 +814,8 @@ def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch)
     ctrl.store.add(tx)
     canvas.draw()
     qapp.processEvents()
+    assert viewer._btn_clear_markup.isEnabled() is True
+    assert _is_reddish(viewer._btn_clear_markup) is True
 
     # Copy during reposition must cancel reposition so clipboard never gets dimmed markup
     ctrl.start_reposition(hl, "move")
@@ -823,7 +840,7 @@ def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch)
     assert len(ctrl.store.elements) == 2
     assert hl.artists and tx.artists
 
-    # Trashcan with Yes clears all elements and removes their artists
+    # Trashcan with Yes clears all elements, removes their artists, and grays out button
     monkeypatch.setattr(
         QtWidgets.QMessageBox,
         "question",
@@ -833,6 +850,426 @@ def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch)
     qapp.processEvents()
     assert ctrl.store.elements == []
     assert hl.artists == [] and tx.artists == []
+    assert viewer._btn_clear_markup.isEnabled() is False
+    assert _is_reddish(viewer._btn_clear_markup) is False
+
+    # Undo restores elements and reactivates red trashcan
+    ctrl.store.undo()
+    qapp.processEvents()
+    assert viewer._btn_clear_markup.isEnabled() is True
+    assert _is_reddish(viewer._btn_clear_markup) is True
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polyline_coordinates_table_edit_copy_paste_and_cancel(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(1.0, 2.0), (3.0, 4.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+
+    # Editor exposes Coordinates button for polylines
+    ed = ElementEditorDialog(pl, parent=canvas)
+    assert hasattr(ed, "_coords_btn")
+    assert ed._coords_btn.text() == "Coordinates\u2026"
+    ed.reject()
+
+    # Live cell edit updates polyline, Cancel reverts
+    dlg = PolylinePointsDialog(pl, parent=canvas)
+    assert dlg.table.rowCount() == 2
+    dlg.table.item(0, 0).setText("1.5")
+    assert pl.points[0] == (1.5, 2.0)
+    dlg.reject()
+    assert pl.points == [(1.0, 2.0), (3.0, 4.0)]
+
+    # Paste Excel TSV with header row expands table and updates points
+    dlg2 = PolylinePointsDialog(pl, parent=canvas)
+    n = dlg2.paste_text("X\tY\r\n10\t20\r\n30\t40\r\n50\t60\r\n")
+    assert n == 3
+    assert dlg2.table.rowCount() == 3
+    assert pl.points == [(10.0, 20.0), (30.0, 40.0), (50.0, 60.0)]
+
+    # Copy selected rectangle outputs exact TSV to clipboard
+    dlg2.table.setRangeSelected(QtWidgets.QTableWidgetSelectionRange(0, 0, 1, 1), True)
+    tsv = dlg2.copy_selection()
+    assert tsv == "10\t20\n30\t40"
+    assert QtWidgets.QApplication.clipboard().text() == "10\t20\n30\t40"
+
+    # CSV paste from row 1 overwrites rows 1..2; OK commits
+    dlg2.table.clearSelection()
+    dlg2.table.setCurrentCell(1, 0)
+    dlg2.paste_text("3.5, 4.5\n5.5, 6.5")
+    dlg2._ok()
+    assert pl.points == [(10.0, 20.0), (3.5, 4.5), (5.5, 6.5)]
+
+    # Fewer than 2 valid rows blocks OK
+    dlg3 = PolylinePointsDialog(pl, parent=canvas)
+    dlg3.table.selectAll()
+    dlg3._delete_rows()
+    dlg3._insert_row(at_end=True)
+    dlg3.table.item(0, 0).setText("1")
+    dlg3.table.item(0, 1).setText("2")
+    dlg3._ok()
+    assert dlg3.result() != QtWidgets.QDialog.DialogCode.Accepted
+    dlg3.reject()
+    assert pl.points == [(10.0, 20.0), (3.5, 4.5), (5.5, 6.5)]
+
+    # Typo on row 1 must NOT be silently dropped as a header
+    dlg4 = PolylinePointsDialog(pl, parent=canvas)
+    dlg4.paste_text("1.0\t2.o\n3.0\t4.0\n5.0\t6.0")
+    assert dlg4.table.item(0, 0).text() == "1.0"
+    assert dlg4.table.item(0, 1).text() == "2.o"
+    assert "ignored 1" in dlg4._status_lbl.text()
+
+    # Real keyboard events via eventFilter: Ctrl+C, Ctrl+V, Delete
+    dlg4.table.clearSelection()
+    dlg4.table.setRangeSelected(QtWidgets.QTableWidgetSelectionRange(1, 0, 2, 1), True)
+    ev_copy = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_C, QtCore.Qt.KeyboardModifier.ControlModifier
+    )
+    QtWidgets.QApplication.sendEvent(dlg4.table, ev_copy)
+    assert QtWidgets.QApplication.clipboard().text() == "3.0\t4.0\n5.0\t6.0"
+
+    dlg4.table.clearSelection()
+    dlg4.table.setCurrentCell(0, 0)
+    ev_paste = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_V, QtCore.Qt.KeyboardModifier.ControlModifier
+    )
+    QtWidgets.QApplication.sendEvent(dlg4.table, ev_paste)
+    assert dlg4.table.item(0, 0).text() == "3.0"
+    assert dlg4.table.item(0, 1).text() == "4.0"
+
+    dlg4.table.setRangeSelected(QtWidgets.QTableWidgetSelectionRange(0, 0, 0, 0), True)
+    _send_key(dlg4.table, QtCore.Qt.Key.Key_Delete)
+    assert dlg4.table.item(0, 0).text() == ""
+    dlg4.reject()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_ctrl_z_undoes_deletions_and_polyline_delete_vertex(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    hl = HLineElement(ax, 5.0)
+    pl = PolylineElement(ax, [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)])
+    hl.apply()
+    pl.apply()
+    ctrl.store.add(hl)
+    ctrl.store.add(pl)
+
+    # 1. Single delete + Ctrl+Z restores original order and artists
+    ctrl.store.remove(hl)
+    assert ctrl.store.elements == [pl]
+    assert hl.artists == []
+    _send_undo(canvas, qapp)
+    assert ctrl.store.elements == [hl, pl]
+    assert len(hl.artists) >= 1
+
+    # 2. Clear All + Ctrl+Z restores every cleared element
+    ctrl.store.clear()
+    assert ctrl.store.elements == []
+    _send_undo(canvas, qapp)
+    assert ctrl.store.elements == [hl, pl]
+    assert hl.artists and pl.artists
+
+    # 3. Interactive delete_vertex removes nearest vertex and Ctrl+Z restores it
+    ctrl.start_reposition(pl, "delete_vertex")
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 8.0, canvas))
+    assert ctrl.mode is None
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+
+    # Editor disables Delete Vertex button when <= 2 points remain
+    ed = ElementEditorDialog(pl, parent=canvas)
+    del_v_btn = next(b for b in ed.findChildren(QtWidgets.QPushButton) if b.text() == "Delete Vertex")
+    assert del_v_btn.isEnabled() is False
+    ed.reject()
+
+    # Ctrl+Z restores the deleted middle vertex
+    _send_undo(canvas, qapp)
+    assert pl.points == [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)]
+
+    # Context menu: Clear All is removed; Delete is red trashcan with confirm; Delete Vertex is neutral
+    q_pl = _qt_pt(ax, 5.0, 8.0, canvas)
+    menu = ctrl.build_context_menu(q_pl, parent=canvas)
+    by_text = {a.text(): a for a in menu.actions() if a.text()}
+    assert "Clear All" not in by_text
+    assert "Delete Vertex" in by_text and "Delete" in by_text
+
+    def _is_reddish(act):
+        img = act.icon().pixmap(16, 16).toImage()
+        reds = []
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 16:
+                    reds.append(c.red() - c.green())
+        return bool(reds) and (sum(reds) / len(reds)) > 60
+
+    assert _is_reddish(by_text["Delete"]) is True
+    assert _is_reddish(by_text["Delete Vertex"]) is False
+
+    # Confirm No keeps element; Yes removes it
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        staticmethod(lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.No),
+    )
+    by_text["Delete"].trigger()
+    assert pl in ctrl.store.elements
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        staticmethod(lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.Yes),
+    )
+    by_text["Delete"].trigger()
+    assert pl not in ctrl.store.elements
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def _send_undo(widget, qapp):
+    ev = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier
+    )
+    QtWidgets.QApplication.sendEvent(widget, ev)
+    qapp.processEvents()
+
+
+def test_ctrl_z_is_ignored_during_a_reposition_tool(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+
+    ctrl.start_reposition(pl, "delete_vertex")
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 8.0, canvas))
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+
+    ctrl.start_reposition(pl, "move_vertex")
+    _send_undo(canvas, qapp)
+    assert ctrl.mode == "reposition"
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+
+    ctrl.cancel()
+    qapp.processEvents()
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+    _send_undo(canvas, qapp)
+    assert pl.points == [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)]
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_undo_keeps_later_edits_in_action_order(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+    old_color = pl.color
+
+    ctrl.start_reposition(pl, "delete_vertex")
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 8.0, canvas))
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+
+    def fake_editor_exec(self):
+        self._set("color", "#FF3355")
+        self._ok()
+        return self.result()
+
+    monkeypatch.setattr(ElementEditorDialog, "exec", fake_editor_exec)
+    ctrl.open_editor(pl)
+    qapp.processEvents()
+    assert pl.color == "#FF3355"
+
+    _send_undo(canvas, qapp)
+    assert pl.color == old_color
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+
+    ctrl.start_reposition(pl, "move_vertex")
+    ctrl.on_left_click(_qt_pt(ax, 1.0, 1.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+    assert pl.points[0] == pytest.approx((2.0, 2.0))
+
+    _send_undo(canvas, qapp)
+    assert pl.points == [(1.0, 1.0), (9.0, 2.0)]
+    _send_undo(canvas, qapp)
+    assert pl.points == [(1.0, 1.0), (5.0, 8.0), (9.0, 2.0)]
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polyline_coordinates_keep_bad_first_pasted_row(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    original = [(50.0, 60.0), (70.0, 80.0), (90.0, 100.0)]
+    pl = PolylineElement(ax, original)
+    pl.apply()
+    ctrl.store.add(pl)
+
+    dlg = PolylinePointsDialog(pl, parent=canvas)
+    dlg.paste_text("1.o\t2.o\n7.0\t8.0\n9.0\t10.0")
+    assert dlg.table.rowCount() == 3
+    assert dlg.table.item(0, 0).text() == "1.o"
+    assert dlg.table.item(0, 1).text() == "2.o"
+    assert dlg.table.item(2, 0).text() == "9.0"
+    assert dlg.table.item(2, 1).text() == "10.0"
+    assert "ignored 1" in dlg._status_lbl.text()
+    assert pl.points == [(7.0, 8.0), (9.0, 10.0)]
+    dlg.reject()
+    assert pl.points == original
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polyline_coordinates_preserve_unchanged_numbers(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    p0 = (1.2345678901234567, 2.345678901234567)
+    p1 = (3.141592653589793, 2.718281828459045)
+    pl = PolylineElement(ax, [p0, p1])
+    pl.apply()
+    ctrl.store.add(pl)
+
+    dlg = PolylinePointsDialog(pl, parent=canvas)
+    dlg._ok()
+    assert pl.points == [p0, p1]
+
+    dlg2 = PolylinePointsDialog(pl, parent=canvas)
+    dlg2.table.item(0, 0).setText("9.5")
+    assert pl.points == [(9.5, p0[1]), p1]
+    dlg2.reject()
+    assert pl.points == [p0, p1]
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_context_menu_hides_delete_vertex_at_two_points(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(1.0, 1.0), (5.0, 5.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+
+    menu = ctrl.build_context_menu(_qt_pt(ax, 3.0, 3.0, canvas), parent=canvas)
+    by_text = {a.text() for a in menu.actions() if a.text()}
+    assert "Delete Vertex" not in by_text
+    assert "Delete" in by_text
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_delete_vertex_button_tracks_coordinates_edits(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(1.0, 1.0), (5.0, 5.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+
+    ed = ElementEditorDialog(pl, parent=canvas)
+    del_btn = next(b for b in ed.findChildren(QtWidgets.QPushButton) if b.text() == "Delete Vertex")
+    assert del_btn.isEnabled() is False
+
+    def fake_exec(self):
+        self._insert_row(at_end=True)
+        self._set_cell(2, 0, "9")
+        self._set_cell(2, 1, "9")
+        self._sync_to_element()
+        self._ok()
+        return self.result()
+
+    monkeypatch.setattr(PolylinePointsDialog, "exec", fake_exec)
+    ed._open_polyline_table()
+    assert pl.points == [(1.0, 1.0), (5.0, 5.0), (9.0, 9.0)]
+    assert del_btn.isEnabled() is True
+
+    ed.reject()
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_cancel_new_text_note_does_not_push_undo(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    monkeypatch.setattr(ElementEditorDialog, "exec", lambda self: (self.reject(), 0)[1])
+    ctrl.start_tool("text")
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 5.0, canvas))
+    assert ctrl.store.elements == []
+    assert ctrl.store.can_undo is False
+
+    _send_undo(canvas, qapp)
+    assert ctrl.store.elements == []
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_save_figure_cancels_reposition_so_markup_is_not_dimmed(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    hl = HLineElement(ax, 5.0, color="#FF0000", alpha=1.0)
+    hl.apply()
+    ctrl.store.add(hl)
+
+    ctrl.start_reposition(hl, "move")
+    assert ctrl.mode == "reposition"
+    assert hl.artists[0].get_alpha() < 1.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = os.path.join(tmp, "saved.png")
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getSaveFileName",
+            staticmethod(lambda *a, **kw: (out_path, "PNG (*.png)")),
+        )
+        viewer._call_mpl("save_figure")
+        assert os.path.exists(out_path)
+
+    assert ctrl.mode is None
+    assert hl.artists[0].get_alpha() == pytest.approx(1.0)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_text_element_highlight_uses_actual_rendered_bounds(qapp):
+    from plotcollector.elements import _text_artist_qt_rect
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    h = float(canvas.height())
+    dpr = float(canvas.device_pixel_ratio)
+    tx = TextElement(ax, (1.0, 5.0), text="Long multi-line note\nSecond line\nThird line", fontsize=14)
+    tx.apply()
+    canvas.draw()
+    actual = _text_artist_qt_rect(tx.artists[0], h, dpr)
+    assert actual is not None and actual.width() > 100 and actual.height() > 50
+
+    rects = []
+
+    class _SpyPainter(QtGui.QPainter):
+        def drawRect(self, rect):
+            rects.append(QtCore.QRectF(rect))
+            super().drawRect(rect)
+
+    img = QtGui.QImage(canvas.width(), canvas.height(), QtGui.QImage.Format.Format_RGBA8888)
+    p = _SpyPainter(img)
+    tx.paint_highlight(p, h, dpr, False)
+    p.end()
+
+    assert len(rects) == 1
+    assert rects[0].width() == pytest.approx(actual.width() + 4.0, abs=1.0)
+    assert rects[0].height() == pytest.approx(actual.height() + 4.0, abs=1.0)
 
     viewer.close()
     qapp.processEvents()
