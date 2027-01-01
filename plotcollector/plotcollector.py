@@ -133,6 +133,11 @@ def _local_point(event):
     return position().toPoint() if position is not None else event.pos()
 
 
+def _local_point_f(event):
+    position = getattr(event, "position", None)
+    return QtCore.QPointF(position() if position is not None else event.pos())
+
+
 def _global_x(event):
     position = getattr(event, "globalPosition", None)
     return position().x() if position is not None else event.globalPos().x()
@@ -342,7 +347,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
             self._cursor_blanked = False
 
     def mouseMoveEvent(self, event):
-        pos = QtCore.QPointF(_local_point(event))
+        pos = _local_point_f(event)
         self.tool_overlay.update_cursor(pos)
         if self.tool_controller.mode is not None:
             self.tool_controller.on_mouse_move(pos)
@@ -352,14 +357,14 @@ class _FigureCanvas(FigureCanvasQTAgg):
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            if self.tool_controller.on_left_click(QtCore.QPointF(_local_point(event))):
+            if self.tool_controller.on_left_click(_local_point_f(event)):
                 event.accept()
                 return
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            if self.tool_controller.on_double_click(QtCore.QPointF(_local_point(event))):
+            if self.tool_controller.on_double_click(_local_point_f(event)):
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)

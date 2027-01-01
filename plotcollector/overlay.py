@@ -17,47 +17,78 @@ _SNAP_BADGE_COLORS = {
 }
 
 
-def _draw_snap_glyph(painter: QtGui.QPainter, x: float, y: float, kind: str, is_dark: bool):
+def _draw_snap_glyph(
+    painter: QtGui.QPainter,
+    x: float,
+    y: float,
+    kind: str,
+    is_dark: bool,
+    in_lens: bool = False,
+):
     painter.save()
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
     painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
 
+    halo = (
+        QtGui.QColor(255, 255, 255, 210)
+        if is_dark
+        else QtGui.QColor(11, 15, 25, 210)
+    )
+    fg_width = 2.2 if in_lens else 1.8
+    halo_width = 3.6
+    center = QtCore.QPointF(x, y)
+
     if kind == "intersection":
-        color = QtGui.QColor("#F59E0B") if is_dark else QtGui.QColor("#D97706")
-        painter.setPen(QtGui.QPen(color, 1.8))
-        r = 6.5
-        a = 5.5
-        painter.drawEllipse(QtCore.QPointF(x, y), r, r)
-        painter.drawLines(
-            [
-                QtCore.QLineF(x - a, y - a, x + a, y + a),
-                QtCore.QLineF(x - a, y + a, x + a, y - a),
-            ]
-        )
+        color = QtGui.QColor("#F59E0B") if is_dark else QtGui.QColor("#FF6B00" if in_lens else "#D97706")
+        r = 8.0 if in_lens else 6.5
+        a = 6.5 if in_lens else 5.5
+        cross = [
+            QtCore.QLineF(x - a, y - a, x + a, y + a),
+            QtCore.QLineF(x - a, y + a, x + a, y - a),
+        ]
+        if in_lens:
+            painter.setPen(QtGui.QPen(halo, halo_width))
+            painter.drawEllipse(center, r, r)
+            painter.drawLines(cross)
+        painter.setPen(QtGui.QPen(color, fg_width))
+        painter.drawEllipse(center, r, r)
+        painter.drawLines(cross)
     elif kind == "scatter":
         color = QtGui.QColor("#38BDF8") if is_dark else QtGui.QColor("#2563EB")
-        painter.setPen(QtGui.QPen(color, 1.8))
-        painter.drawEllipse(QtCore.QPointF(x, y), 5.5, 5.5)
+        r = 6.5 if in_lens else 5.5
+        dot_r = 2.0 if in_lens else 1.5
+        if in_lens:
+            painter.setPen(QtGui.QPen(halo, halo_width))
+            painter.drawEllipse(center, r, r)
+        painter.setPen(QtGui.QPen(color, fg_width))
+        painter.drawEllipse(center, r, r)
         painter.setBrush(color)
-        painter.drawEllipse(QtCore.QPointF(x, y), 1.5, 1.5)
+        painter.drawEllipse(center, dot_r, dot_r)
     elif kind == "line_vertex":
         color = QtGui.QColor("#34D399") if is_dark else QtGui.QColor("#059669")
-        painter.setPen(QtGui.QPen(color, 1.8))
-        painter.drawRect(QtCore.QRectF(x - 4.5, y - 4.5, 9.0, 9.0))
+        hs = 5.5 if in_lens else 4.5
+        rect = QtCore.QRectF(x - hs, y - hs, hs * 2.0, hs * 2.0)
+        if in_lens:
+            painter.setPen(QtGui.QPen(halo, halo_width))
+            painter.drawRect(rect)
+        painter.setPen(QtGui.QPen(color, fg_width))
+        painter.drawRect(rect)
     else:
         color = QtGui.QColor("#34D399") if is_dark else QtGui.QColor("#059669")
-        painter.setPen(QtGui.QPen(color, 1.8))
-        d = 5.5
-        painter.drawPolygon(
-            QtGui.QPolygonF(
-                [
-                    QtCore.QPointF(x, y - d),
-                    QtCore.QPointF(x + d, y),
-                    QtCore.QPointF(x, y + d),
-                    QtCore.QPointF(x - d, y),
-                ]
-            )
+        d = 6.5 if in_lens else 5.5
+        poly = QtGui.QPolygonF(
+            [
+                QtCore.QPointF(x, y - d),
+                QtCore.QPointF(x + d, y),
+                QtCore.QPointF(x, y + d),
+                QtCore.QPointF(x - d, y),
+            ]
         )
+        if in_lens:
+            painter.setPen(QtGui.QPen(halo, halo_width))
+            painter.drawPolygon(poly)
+        painter.setPen(QtGui.QPen(color, fg_width))
+        painter.drawPolygon(poly)
     painter.restore()
 
 
@@ -224,7 +255,7 @@ class ToolOverlay(QtCore.QObject):
             ]
         )
         painter.restore()
-        _draw_snap_glyph(painter, mx, my, snap.kind, is_dark)
+        _draw_snap_glyph(painter, mx, my, snap.kind, is_dark, in_lens=True)
 
     def _paint_hud(
         self,

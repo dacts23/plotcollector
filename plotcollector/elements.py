@@ -3,13 +3,15 @@ import copy
 import math
 
 import numpy as np
+import matplotlib.colors as mcolors
 from matplotlib.backends.qt_compat import QtCore, QtGui
 
 from .spatial import ScaleTransform, plot_is_dark
 
 LINESTYLES = ("-", "--", ":", "-.")
 MARKERS = ("o", "s", "^", "D", "x", "+", ".", "None")
-ARROWSTYLES = ("->", "-|>", "-", "fancy")
+ARROWSTYLES = ("->", "-|>", "-", "fancy", "None")
+TAB10_COLORS: tuple[str, ...] = tuple(mcolors.TABLEAU_COLORS.values())
 MEASURE_DISPLAY_MODES = (
     ("both", "Delta & %"),
     ("delta", "Delta only"),
@@ -111,14 +113,14 @@ def default_markup_color(ax) -> str:
     return "#F59E0B" if plot_is_dark(ax.figure, (ax,)) else "#E11D48"
 
 
-def _label_bbox(ax, alpha: float):
+def _label_bbox(ax, alpha: float, outline: bool = True):
     is_dark = plot_is_dark(ax.figure, (ax,))
     return {
         "boxstyle": "round,pad=0.3",
         "facecolor": "#0F172A" if is_dark else "#FFFFFF",
-        "edgecolor": "#475569" if is_dark else "#CBD5E1",
+        "edgecolor": ("#475569" if is_dark else "#CBD5E1") if outline else "none",
         "alpha": min(0.92, alpha),
-        "linewidth": 0.8,
+        "linewidth": 0.8 if outline else 0.0,
     }
 
 
@@ -194,6 +196,23 @@ class MarkupElement:
 
     def remove(self):
         self._clear_artists()
+        self._request_draw()
+
+    def set_dimmed(self, dimmed: bool):
+        if not dimmed:
+            self.apply()
+            return
+        dim_alpha = self.alpha * 0.22
+        for artist in self.artists:
+            if hasattr(artist, "set_alpha"):
+                artist.set_alpha(dim_alpha)
+            arrow_patch = getattr(artist, "arrow_patch", None)
+            if arrow_patch is not None and hasattr(arrow_patch, "set_alpha"):
+                arrow_patch.set_alpha(dim_alpha)
+            if hasattr(artist, "get_bbox_patch"):
+                bbox_patch = artist.get_bbox_patch()
+                if bbox_patch is not None:
+                    bbox_patch.set_alpha(dim_alpha)
         self._request_draw()
 
     def snapshot(self) -> dict:
@@ -690,6 +709,7 @@ class CalloutElement(MarkupElement):
         fontsize: float = 9.5,
         color: str | None = None,
         box_visible: bool = True,
+        box_outline: bool = True,
         arrowstyle: str = "->",
         alpha: float = 1.0,
     ):
@@ -700,22 +720,24 @@ class CalloutElement(MarkupElement):
         self.decimals = int(decimals)
         self.fontsize = float(fontsize)
         self.box_visible = bool(box_visible)
+        self.box_outline = bool(box_outline)
         self.arrowstyle = arrowstyle
 
     def reposition_modes(self) -> list[tuple[str, str]]:
         return [("move_label", "Move Label"), ("move_anchor", "Move Anchor")]
 
-    def formatted_text(self) -> str:
+    def formatted_text(self, anchor: tuple[float, float] | None = None) -> str:
         raw = self.text.strip()
-        xs = f"{self.anchor[0]:.{self.decimals}f}"
-        ys = f"{self.anchor[1]:.{self.decimals}f}"
+        pt = anchor if anchor is not None else self.anchor
+        xs = f"{pt[0]:.{self.decimals}f}"
+        ys = f"{pt[1]:.{self.decimals}f}"
         if not raw:
             return f"({xs}, {ys})"
         if "{x}" in raw or "{y}" in raw:
             try:
-                return raw.format(x=xs, y=ys)
+                return self.text.format(x=xs, y=ys)
             except (KeyError, ValueError, IndexError):
-                return raw
+                return self.text
         return self.text
 
     def snapshot(self) -> dict:
@@ -727,13 +749,24 @@ class CalloutElement(MarkupElement):
             "fontsize": self.fontsize,
             "color": self.color,
             "box_visible": self.box_visible,
+            "box_outline": self.box_outline,
             "arrowstyle": self.arrowstyle,
             "alpha": self.alpha,
         }
 
     def apply(self):
         self._clear_artists()
-        bbox = _label_bbox(self.axes, self.alpha) if self.box_visible else None
+        bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline) if self.box_visible else None
+        arrowprops = (
+            None
+            if self.arrowstyle == "None"
+            else {
+                "arrowstyle": self.arrowstyle,
+                "color": self.color,
+                "alpha": self.alpha,
+                "linewidth": 1.4,
+            }
+        )
         ann = self.axes.annotate(
             self.formatted_text(),
             xy=self.anchor,
@@ -744,12 +777,7 @@ class CalloutElement(MarkupElement):
             fontsize=self.fontsize,
             alpha=self.alpha,
             bbox=bbox,
-            arrowprops={
-                "arrowstyle": self.arrowstyle,
-                "color": self.color,
-                "alpha": self.alpha,
-                "linewidth": 1.4,
-            },
+            arrowprops=arrowprops,
             zorder=DEFAULT_MARKUP_ZORDER,
         )
         self.artists.append(ann)
@@ -762,11 +790,19 @@ class CalloutElement(MarkupElement):
             and st.ax_y0 - radius_px <= y_qt <= st.ax_y1 + radius_px
         ):
             return None
-        best = None
-        if self.artists:
-            td = _text_artist_hit(self.artists[0], x_qt, y_qt, canvas_h, dpr)
-            if td is not None and td <= radius_px:
-                best = td
+        td = _text_artist_hit(self.artists[0], x_qt, y_qt, canvas_h, dpr) if self.artists else None
+        if self.arrowstyle == "None":
+            if td is not None:
+                return td if td <= radius_px else None
+            p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
+            if p_t is None:
+                return None
+            n_lines = max(1, self.formatted_text().count("\n") + 1)
+            dx = max(p_t[0] - x_qt, 0.0, x_qt - (p_t[0] + 48.0))
+            dy = max((p_t[1] - 18.0 * n_lines) - y_qt, 0.0, y_qt - p_t[1])
+            d = math.hypot(dx, dy)
+            return d if d <= radius_px else None
+        best = td if (td is not None and td <= radius_px) else None
         p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
         p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
         if p_a is not None and p_t is not None:
@@ -780,16 +816,24 @@ class CalloutElement(MarkupElement):
         return best
 
     def paint_highlight(self, painter, canvas_h, dpr, is_dark):
-        p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
         p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
         color = self._highlight_color(is_dark)
         painter.save()
-        painter.setPen(QtGui.QPen(color, 2.5))
-        if p_a is not None and p_t is not None:
-            painter.drawLine(QtCore.QLineF(p_a[0], p_a[1], p_t[0], p_t[1]))
-        if p_a is not None:
-            painter.setBrush(color)
-            painter.drawEllipse(QtCore.QPointF(p_a[0], p_a[1]), 4.5, 4.5)
+        if self.arrowstyle == "None":
+            if p_t is not None:
+                n_lines = max(1, self.formatted_text().count("\n") + 1)
+                h = 18.0 * n_lines + 6.0
+                painter.setPen(QtGui.QPen(color, 2.0, QtCore.Qt.PenStyle.DashLine))
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.drawRect(QtCore.QRectF(p_t[0] - 4.0, p_t[1] - h + 4.0, 52.0, h))
+        else:
+            p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
+            painter.setPen(QtGui.QPen(color, 2.5))
+            if p_a is not None and p_t is not None:
+                painter.drawLine(QtCore.QLineF(p_a[0], p_a[1], p_t[0], p_t[1]))
+            if p_a is not None:
+                painter.setBrush(color)
+                painter.drawEllipse(QtCore.QPointF(p_a[0], p_a[1]), 4.5, 4.5)
         painter.restore()
 
 
@@ -805,6 +849,7 @@ class TextElement(MarkupElement):
         fontsize: float = 10.0,
         color: str | None = None,
         box_visible: bool = True,
+        box_outline: bool = True,
         alpha: float = 1.0,
     ):
         super().__init__(axes, color=color, alpha=alpha)
@@ -812,6 +857,7 @@ class TextElement(MarkupElement):
         self.text = str(text)
         self.fontsize = float(fontsize)
         self.box_visible = bool(box_visible)
+        self.box_outline = bool(box_outline)
 
     def snapshot(self) -> dict:
         return {
@@ -820,12 +866,13 @@ class TextElement(MarkupElement):
             "fontsize": self.fontsize,
             "color": self.color,
             "box_visible": self.box_visible,
+            "box_outline": self.box_outline,
             "alpha": self.alpha,
         }
 
     def apply(self):
         self._clear_artists()
-        bbox = _label_bbox(self.axes, self.alpha) if self.box_visible else None
+        bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline) if self.box_visible else None
         txt = self.axes.text(
             self.pos[0],
             self.pos[1],
@@ -848,8 +895,9 @@ class TextElement(MarkupElement):
         if pt is None:
             return None
         # Fallback box before first Matplotlib draw
+        n_lines = max(1, self.text.count("\n") + 1)
         dx = max(pt[0] - x_qt, 0.0, x_qt - (pt[0] + 40.0))
-        dy = max((pt[1] - 18.0) - y_qt, 0.0, y_qt - pt[1])
+        dy = max((pt[1] - 18.0 * n_lines) - y_qt, 0.0, y_qt - pt[1])
         dist = math.hypot(dx, dy)
         return dist if dist <= radius_px else None
 
@@ -879,6 +927,7 @@ class MeasurementElement(MarkupElement):
         pct_decimals: int = 2,
         display_mode: str = "both",
         box_visible: bool = True,
+        box_outline: bool = True,
         label_text: str = "",
         alpha: float = 1.0,
     ):
@@ -897,6 +946,7 @@ class MeasurementElement(MarkupElement):
         self.pct_decimals = int(pct_decimals)
         self.display_mode = display_mode if display_mode in ("both", "delta", "pct") else "both"
         self.box_visible = bool(box_visible)
+        self.box_outline = bool(box_outline)
         self.label_text = str(label_text)
 
     def ref_value(self) -> float:
@@ -945,6 +995,7 @@ class MeasurementElement(MarkupElement):
             "pct_decimals": self.pct_decimals,
             "display_mode": self.display_mode,
             "box_visible": self.box_visible,
+            "box_outline": self.box_outline,
             "label_text": self.label_text,
             "alpha": self.alpha,
         }
@@ -1025,7 +1076,7 @@ class MeasurementElement(MarkupElement):
             if self.box_visible:
                 offset = (0, 0)
                 ha, va = "center", "center"
-                bbox = _label_bbox(self.axes, self.alpha)
+                bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline)
             else:
                 offset = (6, 0) if vertical else (0, 6)
                 ha = "left" if vertical else "center"

@@ -1,10 +1,11 @@
-from matplotlib.backends.qt_compat import QtGui, QtWidgets
+from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 from .elements import (
     ARROWSTYLES,
     LINESTYLES,
     MARKERS,
     MEASURE_DISPLAY_MODES,
+    TAB10_COLORS,
     MarkupElement,
 )
 from .spatial import color_luminance
@@ -19,229 +20,401 @@ class ElementEditorDialog(QtWidgets.QDialog):
         self.reposition_mode: str | None = None
 
         self.setWindowTitle(f"Edit {element.display_name}")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(380)
 
         root = QtWidgets.QVBoxLayout(self)
-        form = QtWidgets.QFormLayout()
-        root.addLayout(form)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-        # Text / label
-        if hasattr(element, "text"):
-            edit = QtWidgets.QLineEdit(element.text)
-            if element.kind == "callout":
-                edit.setPlaceholderText("Blank = (x, y), or use {x}, {y}")
-            edit.textChanged.connect(lambda v: self._set("text", v))
-            form.addRow("Text", edit)
-            self._text_edit = edit
-        elif hasattr(element, "label_text"):
-            edit = QtWidgets.QLineEdit(element.label_text)
-            if element.kind in ("measure_v", "measure_h"):
-                edit.setPlaceholderText("Blank = auto, or use {delta}, {pct}, {ref}, {study}")
-            else:
-                edit.setPlaceholderText("Blank = auto numeric label")
-            edit.textChanged.connect(lambda v: self._set("label_text", v))
-            form.addRow("Label text", edit)
-            self._text_edit = edit
+        is_measure = element.kind in ("measure_v", "measure_h")
 
-        # Measurement display mode (both / delta / pct)
-        if hasattr(element, "display_mode"):
-            combo = QtWidgets.QComboBox()
-            for key, label in MEASURE_DISPLAY_MODES:
-                combo.addItem(label, key)
-            cur_idx = next(
-                (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
-                0,
-            )
-            combo.setCurrentIndex(cur_idx)
-            combo.currentIndexChanged.connect(
-                lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
-            )
-            form.addRow("Display", combo)
-            self._display_combo = combo
-            if hasattr(self, "_text_edit"):
-                self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
-                self._text_edit.textChanged.connect(
-                    lambda t, c=combo: c.setEnabled(not bool(t.strip()))
-                )
-
-        # Show label / coords toggle
-        if hasattr(element, "show_label"):
-            chk = QtWidgets.QCheckBox("Show numeric label")
-            chk.setChecked(element.show_label)
-            chk.toggled.connect(lambda v: self._set("show_label", v))
-            form.addRow("", chk)
-        if hasattr(element, "show_coords"):
-            chk = QtWidgets.QCheckBox("Show coordinates")
-            chk.setChecked(element.show_coords)
-            chk.toggled.connect(lambda v: self._set("show_coords", v))
-            form.addRow("", chk)
-
-        # Decimal places
-        if hasattr(element, "decimals"):
-            spin = QtWidgets.QSpinBox()
-            spin.setRange(0, 10)
-            spin.setValue(int(element.decimals))
-            spin.valueChanged.connect(lambda v: self._set("decimals", int(v)))
-            lbl = "Delta decimals" if hasattr(element, "pct_decimals") else "Decimal places"
-            form.addRow(lbl, spin)
-            self._decimals_spin = spin
-        if hasattr(element, "pct_decimals"):
-            spin = QtWidgets.QSpinBox()
-            spin.setRange(0, 10)
-            spin.setValue(int(element.pct_decimals))
-            spin.valueChanged.connect(lambda v: self._set("pct_decimals", int(v)))
-            form.addRow("Percent decimals", spin)
-            self._pct_decimals_spin = spin
-
-        # Exact numeric coordinate fields
-        if element.kind == "hline":
-            form.addRow("Y value", self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)))
-        elif element.kind == "vline":
-            form.addRow("X value", self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)))
-        elif element.kind == "point":
-            form.addRow("X", self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)))
-            form.addRow("Y", self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)))
-        elif element.kind == "callout":
-            form.addRow(
-                "Anchor X",
-                self._make_double_spin(
-                    element.anchor[0],
-                    -1e12,
-                    1e12,
-                    6,
-                    0.1,
-                    lambda v: self._set("anchor", (v, element.anchor[1])),
-                ),
-            )
-            form.addRow(
-                "Anchor Y",
-                self._make_double_spin(
-                    element.anchor[1],
-                    -1e12,
-                    1e12,
-                    6,
-                    0.1,
-                    lambda v: self._set("anchor", (element.anchor[0], v)),
-                ),
-            )
-
-        elif element.kind in ("measure_v", "measure_h"):
-            form.addRow(
-                "Ref X",
-                self._make_double_spin(
-                    element.ref[0], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (v, element.ref[1]))
-                ),
-            )
-            form.addRow(
-                "Ref Y",
-                self._make_double_spin(
-                    element.ref[1], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (element.ref[0], v))
-                ),
-            )
-            form.addRow(
-                "Study X",
-                self._make_double_spin(
-                    element.study[0],
-                    -1e12,
-                    1e12,
-                    6,
-                    0.1,
-                    lambda v: self._set("study", (v, element.study[1])),
-                ),
-            )
-            form.addRow(
-                "Study Y",
-                self._make_double_spin(
-                    element.study[1],
-                    -1e12,
-                    1e12,
-                    6,
-                    0.1,
-                    lambda v: self._set("study", (element.study[0], v)),
-                ),
-            )
-
-        # Color picker
-        self._color_btn = QtWidgets.QPushButton()
-        self._sync_color_btn()
-        self._color_btn.clicked.connect(self._pick_color)
-        form.addRow("Color", self._color_btn)
-
-        # Line properties
-        if hasattr(element, "linewidth"):
-            form.addRow(
-                "Line width",
-                self._make_double_spin(element.linewidth, 0.5, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
-            )
-        if hasattr(element, "linestyle"):
-            combo = QtWidgets.QComboBox()
-            combo.addItems(LINESTYLES)
-            combo.setCurrentText(element.linestyle)
-            combo.currentTextChanged.connect(lambda v: self._set("linestyle", v))
-            form.addRow("Line style", combo)
-
-        # Marker properties
-        if hasattr(element, "marker"):
-            combo = QtWidgets.QComboBox()
-            combo.addItems(MARKERS)
-            combo.setCurrentText(element.marker)
-            combo.currentTextChanged.connect(lambda v: self._set("marker", v))
-            form.addRow("Marker", combo)
-        if hasattr(element, "markersize"):
-            form.addRow(
-                "Marker size",
-                self._make_double_spin(element.markersize, 1.0, 24.0, 1, 0.5, lambda v: self._set("markersize", v)),
-            )
-        if hasattr(element, "closed"):
-            chk = QtWidgets.QCheckBox("Closed polygon")
-            chk.setChecked(element.closed)
-            chk.toggled.connect(lambda v: self._set("closed", v))
-            form.addRow("", chk)
-
-        # Typography / box / arrow
-        if hasattr(element, "fontsize"):
-            form.addRow(
-                "Font size",
-                self._make_double_spin(element.fontsize, 6.0, 36.0, 1, 0.5, lambda v: self._set("fontsize", v)),
-            )
-        if hasattr(element, "box_visible"):
-            chk = QtWidgets.QCheckBox("Background box")
-            chk.setChecked(element.box_visible)
-            chk.toggled.connect(lambda v: self._set("box_visible", v))
-            form.addRow("", chk)
-        if hasattr(element, "arrowstyle"):
-            combo = QtWidgets.QComboBox()
-            combo.addItems(ARROWSTYLES)
-            combo.setCurrentText(element.arrowstyle)
-            combo.currentTextChanged.connect(lambda v: self._set("arrowstyle", v))
-            form.addRow("Arrow style", combo)
-
-        # Opacity
-        form.addRow(
-            "Opacity",
-            self._make_double_spin(element.alpha, 0.1, 1.0, 2, 0.1, lambda v: self._set("alpha", v)),
+        # --- Group 1: Label & Format ---
+        has_label_group = any(
+            hasattr(element, attr)
+            for attr in ("text", "label_text", "display_mode", "show_label", "show_coords", "decimals", "pct_decimals")
         )
+        if has_label_group:
+            lbl_box = QtWidgets.QGroupBox("Label && Format")
+            lbl_lay = QtWidgets.QVBoxLayout(lbl_box)
+            lbl_lay.setContentsMargins(10, 8, 10, 8)
+            lbl_lay.setSpacing(6)
 
-        # Action row: reposition + delete
-        action_row = QtWidgets.QHBoxLayout()
-        for mode_key, label in element.reposition_modes():
-            btn = QtWidgets.QPushButton(label)
-            btn.clicked.connect(lambda _checked=False, mk=mode_key: self._reposition(mk))
-            action_row.addWidget(btn)
-        action_row.addStretch(1)
+            if hasattr(element, "text"):
+                edit = QtWidgets.QTextEdit()
+                edit.setAcceptRichText(False)
+                edit.setTabChangesFocus(True)
+                edit.setFixedHeight(64)
+                edit.setPlainText(element.text)
+                if element.kind == "callout":
+                    edit.setPlaceholderText("Blank = (x, y), or use {x}, {y} (multi-line supported)")
+                else:
+                    edit.setPlaceholderText("Multi-line text supported")
+                edit.textChanged.connect(lambda e=edit: self._set("text", e.toPlainText()))
+                row = QtWidgets.QHBoxLayout()
+                row.addWidget(QtWidgets.QLabel("Text"), 0, QtCore.Qt.AlignmentFlag.AlignTop)
+                row.addWidget(edit, 1)
+                lbl_lay.addLayout(row)
+                self._text_edit = edit
+            elif hasattr(element, "label_text"):
+                edit = QtWidgets.QLineEdit(element.label_text)
+                if is_measure:
+                    edit.setPlaceholderText("Blank = auto, or use {delta}, {pct}, {ref}, {study}")
+                else:
+                    edit.setPlaceholderText("Blank = auto numeric label")
+                edit.textChanged.connect(lambda v: self._set("label_text", v))
+                row = QtWidgets.QHBoxLayout()
+                row.addWidget(QtWidgets.QLabel("Label"))
+                row.addWidget(edit, 1)
+                lbl_lay.addLayout(row)
+                self._text_edit = edit
+
+            # Display mode + toggles row
+            if hasattr(element, "display_mode") or hasattr(element, "show_label") or hasattr(element, "show_coords"):
+                row = QtWidgets.QHBoxLayout()
+                row.setSpacing(10)
+                if hasattr(element, "display_mode"):
+                    combo = QtWidgets.QComboBox()
+                    for key, label in MEASURE_DISPLAY_MODES:
+                        combo.addItem(label, key)
+                    cur_idx = next(
+                        (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
+                        0,
+                    )
+                    combo.setCurrentIndex(cur_idx)
+                    combo.currentIndexChanged.connect(
+                        lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
+                    )
+                    row.addWidget(QtWidgets.QLabel("Display"))
+                    row.addWidget(combo, 1)
+                    self._display_combo = combo
+                    if hasattr(self, "_text_edit"):
+                        self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
+                        self._text_edit.textChanged.connect(
+                            lambda t, c=combo: c.setEnabled(not bool(t.strip()))
+                        )
+                    if hasattr(element, "box_visible"):
+                        self._add_box_controls(row, element)
+                if hasattr(element, "show_label"):
+                    chk = QtWidgets.QCheckBox("Show numeric label")
+                    chk.setChecked(element.show_label)
+                    chk.toggled.connect(lambda v: self._set("show_label", v))
+                    row.addWidget(chk)
+                if hasattr(element, "show_coords"):
+                    chk = QtWidgets.QCheckBox("Show coordinates")
+                    chk.setChecked(element.show_coords)
+                    chk.toggled.connect(lambda v: self._set("show_coords", v))
+                    row.addWidget(chk)
+                row.addStretch(1)
+                lbl_lay.addLayout(row)
+
+            # Decimal places row
+            if hasattr(element, "decimals") or hasattr(element, "pct_decimals"):
+                row = QtWidgets.QHBoxLayout()
+                row.setSpacing(10)
+                if hasattr(element, "decimals"):
+                    spin = QtWidgets.QSpinBox()
+                    spin.setRange(0, 10)
+                    spin.setValue(int(element.decimals))
+                    spin.valueChanged.connect(lambda v: self._set("decimals", int(v)))
+                    lbl = "Delta dec." if hasattr(element, "pct_decimals") else "Decimals"
+                    row.addWidget(QtWidgets.QLabel(lbl))
+                    row.addWidget(spin)
+                    self._decimals_spin = spin
+                if hasattr(element, "pct_decimals"):
+                    spin = QtWidgets.QSpinBox()
+                    spin.setRange(0, 10)
+                    spin.setValue(int(element.pct_decimals))
+                    spin.valueChanged.connect(lambda v: self._set("pct_decimals", int(v)))
+                    row.addWidget(QtWidgets.QLabel("Pct dec."))
+                    row.addWidget(spin)
+                    self._pct_decimals_spin = spin
+                row.addStretch(1)
+                lbl_lay.addLayout(row)
+
+            root.addWidget(lbl_box)
+
+        # --- Group 2: Position ---
+        rep_modes = element.reposition_modes()
+        has_coords = element.kind in ("hline", "vline", "point", "callout", "measure_v", "measure_h")
+        if has_coords or rep_modes:
+            pos_box = QtWidgets.QGroupBox("Position")
+            pos_lay = QtWidgets.QVBoxLayout(pos_box)
+            pos_lay.setContentsMargins(10, 8, 10, 8)
+            pos_lay.setSpacing(6)
+
+            if has_coords:
+                grid = QtWidgets.QGridLayout()
+                grid.setHorizontalSpacing(8)
+                grid.setVerticalSpacing(6)
+                if element.kind == "hline":
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 0)
+                    grid.addWidget(
+                        self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)),
+                        0,
+                        1,
+                    )
+                    grid.setColumnStretch(1, 1)
+                elif element.kind == "vline":
+                    grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
+                    grid.addWidget(
+                        self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)),
+                        0,
+                        1,
+                    )
+                    grid.setColumnStretch(1, 1)
+                elif element.kind == "point":
+                    grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
+                    grid.addWidget(
+                        self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)),
+                        0,
+                        1,
+                    )
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                    grid.addWidget(
+                        self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)),
+                        0,
+                        3,
+                    )
+                    grid.setColumnStretch(1, 1)
+                    grid.setColumnStretch(3, 1)
+                elif element.kind == "callout":
+                    grid.addWidget(QtWidgets.QLabel("Anchor X"), 0, 0)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.anchor[0],
+                            -1e12,
+                            1e12,
+                            6,
+                            0.1,
+                            lambda v: self._set("anchor", (v, element.anchor[1])),
+                        ),
+                        0,
+                        1,
+                    )
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.anchor[1],
+                            -1e12,
+                            1e12,
+                            6,
+                            0.1,
+                            lambda v: self._set("anchor", (element.anchor[0], v)),
+                        ),
+                        0,
+                        3,
+                    )
+                    grid.setColumnStretch(1, 1)
+                    grid.setColumnStretch(3, 1)
+                elif is_measure:
+                    grid.addWidget(QtWidgets.QLabel("Reference"), 0, 0)
+                    grid.addWidget(QtWidgets.QLabel("X"), 0, 1)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.ref[0], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (v, element.ref[1]))
+                        ),
+                        0,
+                        2,
+                    )
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 3)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.ref[1], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (element.ref[0], v))
+                        ),
+                        0,
+                        4,
+                    )
+                    grid.addWidget(QtWidgets.QLabel("Study"), 1, 0)
+                    grid.addWidget(QtWidgets.QLabel("X"), 1, 1)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.study[0],
+                            -1e12,
+                            1e12,
+                            6,
+                            0.1,
+                            lambda v: self._set("study", (v, element.study[1])),
+                        ),
+                        1,
+                        2,
+                    )
+                    grid.addWidget(QtWidgets.QLabel("Y"), 1, 3)
+                    grid.addWidget(
+                        self._make_double_spin(
+                            element.study[1],
+                            -1e12,
+                            1e12,
+                            6,
+                            0.1,
+                            lambda v: self._set("study", (element.study[0], v)),
+                        ),
+                        1,
+                        4,
+                    )
+                    grid.setColumnStretch(2, 1)
+                    grid.setColumnStretch(4, 1)
+                pos_lay.addLayout(grid)
+
+            if rep_modes:
+                btn_row = QtWidgets.QHBoxLayout()
+                btn_row.setSpacing(6)
+                for mode_key, label in rep_modes:
+                    btn = QtWidgets.QPushButton(label)
+                    btn.clicked.connect(lambda _checked=False, mk=mode_key: self._reposition(mk))
+                    btn_row.addWidget(btn)
+                btn_row.addStretch(1)
+                pos_lay.addLayout(btn_row)
+
+            root.addWidget(pos_box)
+
+        # --- Group 3: Appearance ---
+        app_box = QtWidgets.QGroupBox("Appearance")
+        app_grid = QtWidgets.QGridLayout(app_box)
+        app_grid.setContentsMargins(10, 8, 10, 8)
+        app_grid.setHorizontalSpacing(8)
+        app_grid.setVerticalSpacing(6)
+
+        row_idx = 0
+        self._color_btn = QtWidgets.QPushButton()
+        self._color_btn.clicked.connect(self._pick_color)
+        app_grid.addWidget(QtWidgets.QLabel("Color"), row_idx, 0)
+        app_grid.addWidget(self._color_btn, row_idx, 1)
+        app_grid.addWidget(QtWidgets.QLabel("Opacity"), row_idx, 2)
+        app_grid.addWidget(
+            self._make_double_spin(element.alpha, 0.1, 1.0, 2, 0.1, lambda v: self._set("alpha", v)),
+            row_idx,
+            3,
+        )
+        row_idx += 1
+
+        # Quick tab10 palette swatches
+        swatch_row = QtWidgets.QHBoxLayout()
+        swatch_row.setSpacing(4)
+        self._color_swatches: list[tuple[str, QtWidgets.QPushButton]] = []
+        for hex_code in TAB10_COLORS:
+            sw = QtWidgets.QPushButton()
+            sw.setFixedSize(20, 18)
+            sw.setToolTip(hex_code.upper())
+            sw.clicked.connect(lambda _checked=False, hx=hex_code: self._select_color(hx))
+            swatch_row.addWidget(sw)
+            self._color_swatches.append((hex_code, sw))
+        swatch_row.addStretch(1)
+        app_grid.addLayout(swatch_row, row_idx, 1, 1, 3)
+        self._sync_color_btn()
+        row_idx += 1
+
+        if hasattr(element, "linewidth") or hasattr(element, "linestyle"):
+            if hasattr(element, "linewidth"):
+                app_grid.addWidget(QtWidgets.QLabel("Width"), row_idx, 0)
+                app_grid.addWidget(
+                    self._make_double_spin(element.linewidth, 0.5, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
+                    row_idx,
+                    1,
+                )
+            if hasattr(element, "linestyle"):
+                combo = QtWidgets.QComboBox()
+                combo.addItems(LINESTYLES)
+                combo.setCurrentText(element.linestyle)
+                combo.currentTextChanged.connect(lambda v: self._set("linestyle", v))
+                app_grid.addWidget(QtWidgets.QLabel("Style"), row_idx, 2)
+                app_grid.addWidget(combo, row_idx, 3)
+            row_idx += 1
+
+        if hasattr(element, "marker") or hasattr(element, "markersize"):
+            if hasattr(element, "marker"):
+                combo = QtWidgets.QComboBox()
+                combo.addItems(MARKERS)
+                combo.setCurrentText(element.marker)
+                combo.currentTextChanged.connect(lambda v: self._set("marker", v))
+                app_grid.addWidget(QtWidgets.QLabel("Marker"), row_idx, 0)
+                app_grid.addWidget(combo, row_idx, 1)
+            if hasattr(element, "markersize"):
+                app_grid.addWidget(QtWidgets.QLabel("Size"), row_idx, 2)
+                app_grid.addWidget(
+                    self._make_double_spin(element.markersize, 1.0, 24.0, 1, 0.5, lambda v: self._set("markersize", v)),
+                    row_idx,
+                    3,
+                )
+            row_idx += 1
+            if hasattr(element, "closed"):
+                chk = QtWidgets.QCheckBox("Closed polygon")
+                chk.setChecked(element.closed)
+                chk.toggled.connect(lambda v: self._set("closed", v))
+                app_grid.addWidget(chk, row_idx, 0, 1, 4)
+                row_idx += 1
+
+        # Typography / arrow / box (for non-measurements where box_visible is not in Label & Format)
+        show_box_here = hasattr(element, "box_visible") and not is_measure
+        if hasattr(element, "fontsize") or hasattr(element, "arrowstyle") or show_box_here:
+            if hasattr(element, "fontsize"):
+                app_grid.addWidget(QtWidgets.QLabel("Font size"), row_idx, 0)
+                app_grid.addWidget(
+                    self._make_double_spin(element.fontsize, 6.0, 36.0, 1, 0.5, lambda v: self._set("fontsize", v)),
+                    row_idx,
+                    1,
+                )
+            if hasattr(element, "arrowstyle"):
+                combo = QtWidgets.QComboBox()
+                combo.addItems(ARROWSTYLES)
+                combo.setCurrentText(element.arrowstyle)
+                combo.currentTextChanged.connect(lambda v: self._set("arrowstyle", v))
+                app_grid.addWidget(QtWidgets.QLabel("Arrow"), row_idx, 2)
+                app_grid.addWidget(combo, row_idx, 3)
+            elif show_box_here:
+                box_row = QtWidgets.QHBoxLayout()
+                box_row.setSpacing(8)
+                self._add_box_controls(box_row, element)
+                box_row.addStretch(1)
+                app_grid.addLayout(box_row, row_idx, 2, 1, 2)
+                show_box_here = False
+            row_idx += 1
+            if show_box_here:
+                box_row = QtWidgets.QHBoxLayout()
+                box_row.setSpacing(8)
+                self._add_box_controls(box_row, element)
+                box_row.addStretch(1)
+                app_grid.addLayout(box_row, row_idx, 0, 1, 4)
+                row_idx += 1
+
+        app_grid.setColumnStretch(1, 1)
+        app_grid.setColumnStretch(3, 1)
+        root.addWidget(app_box)
+
+        # --- Footer: Delete (left) | Cancel / OK (right) ---
+        footer = QtWidgets.QHBoxLayout()
+        footer.setSpacing(6)
         del_btn = QtWidgets.QPushButton("Delete")
+        del_btn.setStyleSheet(
+            "QPushButton { color: #DC2626; border: 1px solid #FCA5A5; "
+            "border-radius: 4px; padding: 4px 12px; font-weight: 600; } "
+            "QPushButton:hover { background-color: #FEF2F2; }"
+        )
         del_btn.clicked.connect(self._delete)
-        action_row.addWidget(del_btn)
-        root.addLayout(action_row)
+        footer.addWidget(del_btn)
+        footer.addStretch(1)
 
-        # OK / Cancel
         buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.StandardButton.Ok
-            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+            QtWidgets.QDialogButtonBox.StandardButton.Cancel
+            | QtWidgets.QDialogButtonBox.StandardButton.Ok
         )
         buttons.accepted.connect(self._ok)
         buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        footer.addWidget(buttons)
+        root.addLayout(footer)
+
+    def _add_box_controls(self, layout: QtWidgets.QHBoxLayout, element: MarkupElement):
+        chk = QtWidgets.QCheckBox("Background box")
+        chk.setChecked(element.box_visible)
+        chk.toggled.connect(lambda v: self._set("box_visible", v))
+        layout.addWidget(chk)
+        if hasattr(element, "box_outline"):
+            out_chk = QtWidgets.QCheckBox("Outline")
+            out_chk.setChecked(element.box_outline)
+            out_chk.setEnabled(bool(element.box_visible))
+            out_chk.toggled.connect(lambda v: self._set("box_outline", v))
+            chk.toggled.connect(out_chk.setEnabled)
+            layout.addWidget(out_chk)
+            self._outline_chk = out_chk
 
     @staticmethod
     def _make_double_spin(value, lo, hi, decimals, step, on_change):
@@ -253,6 +426,10 @@ class ElementEditorDialog(QtWidgets.QDialog):
         spin.valueChanged.connect(lambda v: on_change(float(v)))
         return spin
 
+    def _select_color(self, hex_code: str):
+        self._set("color", hex_code)
+        self._sync_color_btn()
+
     def _sync_color_btn(self):
         c = QtGui.QColor(self.element.color)
         lum = color_luminance((c.redF(), c.greenF(), c.blueF(), 1.0))
@@ -262,14 +439,28 @@ class ElementEditorDialog(QtWidgets.QDialog):
             f"background-color: {self.element.color}; color: {fg}; "
             "border-radius: 4px; padding: 3px 10px; font-weight: 600;"
         )
+        cur_hex = self.element.color.lower()
+        for hex_code, sw in getattr(self, "_color_swatches", ()):
+            sc = QtGui.QColor(hex_code)
+            if hex_code.lower() == cur_hex:
+                sw_lum = color_luminance((sc.redF(), sc.greenF(), sc.blueF(), 1.0))
+                border = "#0F172A" if sw_lum > 0.45 else "#FFFFFF"
+                sw.setStyleSheet(
+                    f"background-color: {hex_code}; border: 2px solid {border}; border-radius: 3px;"
+                )
+            else:
+                sw.setStyleSheet(
+                    f"background-color: {hex_code}; border: 1px solid #94A3B8; border-radius: 3px;"
+                )
 
     def _pick_color(self):
+        for i, hex_code in enumerate(TAB10_COLORS):
+            QtWidgets.QColorDialog.setCustomColor(i, QtGui.QColor(hex_code))
         chosen = QtWidgets.QColorDialog.getColor(
             QtGui.QColor(self.element.color), self, "Choose color"
         )
         if chosen.isValid():
-            self._set("color", chosen.name())
-            self._sync_color_btn()
+            self._select_color(chosen.name())
 
     def _set(self, field: str, value):
         setattr(self.element, field, value)

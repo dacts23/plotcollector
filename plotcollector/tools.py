@@ -15,11 +15,12 @@ from .elements import (
     TextElement,
     VLineElement,
     data_to_qt,
+    default_markup_color,
     format_measurement_text,
     qt_to_data,
     scale_midpoint,
 )
-from .spatial import ScaleTransform, axes_at_point, plot_is_dark
+from .spatial import ScaleTransform, axes_at_point, plot_is_dark, qt_pen_style
 
 _TOOL_META = {
     "inspect": ("Snap Inspect", "Move cursor to snap to lines, scatter points, or intersections"),
@@ -79,12 +80,15 @@ class ToolController(QtCore.QObject):
         self.modeChanged.emit()
 
     def start_reposition(self, element: MarkupElement, reposition_kind: str):
+        if self.mode == "reposition" and self._reposition_target is not None:
+            self._restore_reposition()
         self._clear_state()
         self._reposition_target = element
         self._reposition_kind = reposition_kind
         self._reposition_backup = element.snapshot()
         self._anchor_axes = element.axes
         self.mode = "reposition"
+        element.set_dimmed(True)
 
         prompts = {
             "move": f"Click new position for {element.display_name}",
@@ -546,56 +550,118 @@ class ToolController(QtCore.QObject):
             return
 
         is_dark = plot_is_dark(figure, (ax,))
-        preview_color = QtGui.QColor("#F59E0B") if is_dark else QtGui.QColor("#E11D48")
-        pen = QtGui.QPen(preview_color, 1.6, QtCore.Qt.PenStyle.DashLine)
+        default_col = default_markup_color(ax)
 
         painter.save()
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         painter.setClipRect(QtCore.QRectF(st.ax_x0, st.ax_y0, st.ax_x1 - st.ax_x0, st.ax_y1 - st.ax_y0))
-        painter.setPen(pen)
 
         kind = self.mode
         elem = self._reposition_target
         if kind == "reposition" and elem is not None:
             rk = self._reposition_kind
+            gc = self._ghost_color(elem.color, elem.alpha)
             if isinstance(elem, HLineElement):
+                painter.setPen(QtGui.QPen(gc, elem.linewidth, qt_pen_style(elem.linestyle)))
                 painter.drawLine(QtCore.QLineF(st.ax_x0, ty, st.ax_x1, ty))
+                if elem.show_label:
+                    cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                    lbl = elem.label_text.strip() or (
+                        f"y = {cur_d[1]:.{elem.decimals}f}" if cur_d is not None else elem.formatted_label()
+                    )
+                    self._draw_ghost_box_text(
+                        painter, st.ax_x1 - 6.0, ty - 2.0, lbl, 8.5, gc, is_dark, box_visible=False, ha="right", va="bottom"
+                    )
             elif isinstance(elem, VLineElement):
+                painter.setPen(QtGui.QPen(gc, elem.linewidth, qt_pen_style(elem.linestyle)))
                 painter.drawLine(QtCore.QLineF(tx, st.ax_y0, tx, st.ax_y1))
+                if elem.show_label:
+                    cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                    lbl = elem.label_text.strip() or (
+                        f"x = {cur_d[0]:.{elem.decimals}f}" if cur_d is not None else elem.formatted_label()
+                    )
+                    self._draw_ghost_box_text(
+                        painter, tx + 4.0, st.ax_y0 + 4.0, lbl, 8.5, gc, is_dark, box_visible=False, ha="left", va="top"
+                    )
             elif isinstance(elem, PointElement):
-                painter.setBrush(preview_color)
-                painter.drawEllipse(QtCore.QPointF(tx, ty), 4.5, 4.5)
+                marker = elem.marker if elem.marker != "None" else "o"
+                self._draw_ghost_marker(painter, tx, ty, marker, elem.markersize, gc)
+                if elem.show_coords:
+                    cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                    if cur_d is not None:
+                        lbl = f"({cur_d[0]:.{elem.decimals}f}, {cur_d[1]:.{elem.decimals}f})"
+                        self._draw_ghost_box_text(
+                            painter, tx + 8.0, ty - 8.0, lbl, 8.5, gc, is_dark, box_visible=True, ha="left", va="bottom"
+                        )
             elif isinstance(elem, TextElement):
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawRect(QtCore.QRectF(tx - 4.0, ty - 20.0, 48.0, 24.0))
-            elif isinstance(elem, CalloutElement) and rk == "move_label":
-                ap = data_to_qt(ax, elem.anchor[0], elem.anchor[1], canvas_h, dpr)
-                if ap is not None:
-                    painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
-            elif isinstance(elem, CalloutElement) and rk == "move_anchor":
-                tp = data_to_qt(ax, elem.text_pos[0], elem.text_pos[1], canvas_h, dpr)
-                if tp is not None:
-                    painter.drawLine(QtCore.QLineF(tx, ty, tp[0], tp[1]))
+                self._draw_ghost_box_text(
+                    painter,
+                    tx,
+                    ty,
+                    elem.text,
+                    elem.fontsize,
+                    gc,
+                    is_dark,
+                    box_visible=elem.box_visible,
+                    box_outline=elem.box_outline,
+                    ha="left",
+                    va="bottom",
+                )
+            elif isinstance(elem, CalloutElement) and rk in ("move_label", "move_anchor"):
+                if rk == "move_label":
+                    ap = data_to_qt(ax, elem.anchor[0], elem.anchor[1], canvas_h, dpr)
+                    tp = (tx, ty)
+                    text = elem.formatted_text()
+                else:
+                    ap = (tx, ty)
+                    tp = data_to_qt(ax, elem.text_pos[0], elem.text_pos[1], canvas_h, dpr)
+                    cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                    text = elem.formatted_text(anchor=cur_d) if cur_d is not None else elem.formatted_text()
+                if ap is not None and tp is not None:
+                    if elem.arrowstyle != "None":
+                        self._draw_ghost_arrow(painter, ap, tp, gc, 1.4, elem.arrowstyle)
+                    self._draw_ghost_box_text(
+                        painter,
+                        tp[0],
+                        tp[1],
+                        text,
+                        elem.fontsize,
+                        gc,
+                        is_dark,
+                        box_visible=elem.box_visible,
+                        box_outline=elem.box_outline,
+                        ha="left",
+                        va="bottom",
+                    )
             elif isinstance(elem, AxLineElement) and self._points:
+                painter.setPen(QtGui.QPen(gc, elem.linewidth, qt_pen_style(elem.linestyle)))
                 self._draw_extended_line(painter, ax, self._points[0], (tx, ty), st, canvas_h, dpr)
-            elif isinstance(elem, PolylineElement) and rk == "move_vertex" and self._reposition_vertex_idx is not None:
-                vi = self._reposition_vertex_idx
-                n_pts = len(elem.points)
-                neighbors = []
-                if vi > 0:
-                    neighbors.append(vi - 1)
-                elif elem.closed and n_pts >= 2:
-                    neighbors.append(n_pts - 1)
-                if vi < n_pts - 1:
-                    neighbors.append(vi + 1)
-                elif elem.closed and n_pts >= 2:
-                    neighbors.append(0)
-                for ni in neighbors:
-                    np_qt = data_to_qt(ax, elem.points[ni][0], elem.points[ni][1], canvas_h, dpr)
-                    if np_qt is not None:
-                        painter.drawLine(QtCore.QLineF(np_qt[0], np_qt[1], tx, ty))
-                painter.setBrush(preview_color)
-                painter.drawEllipse(QtCore.QPointF(tx, ty), 4.5, 4.5)
+                p1_qt = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
+                if p1_qt is not None:
+                    self._draw_ghost_marker(painter, p1_qt[0], p1_qt[1], "o", 5.0, gc)
+            elif isinstance(elem, PolylineElement) and rk == "move_vertex":
+                if self._reposition_vertex_idx is None:
+                    # Highlight nearest vertex candidate before click 1
+                    vi = elem.nearest_vertex_index(tx, ty, canvas_h, dpr)
+                    if 0 <= vi < len(elem.points):
+                        vq = data_to_qt(ax, elem.points[vi][0], elem.points[vi][1], canvas_h, dpr)
+                        if vq is not None:
+                            painter.setPen(QtGui.QPen(gc, 2.0))
+                            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                            painter.drawEllipse(QtCore.QPointF(vq[0], vq[1]), max(6.0, elem.markersize + 3.0), max(6.0, elem.markersize + 3.0))
+                else:
+                    vi = self._reposition_vertex_idx
+                    pts_qt = []
+                    for i, (px, py) in enumerate(elem.points):
+                        if i == vi:
+                            pts_qt.append((tx, ty))
+                        else:
+                            pq = data_to_qt(ax, px, py, canvas_h, dpr)
+                            if pq is not None:
+                                pts_qt.append(pq)
+                    self._draw_ghost_polyline(
+                        painter, pts_qt, gc, elem.linewidth, elem.linestyle, elem.marker, elem.markersize, elem.closed
+                    )
             elif isinstance(elem, MeasurementElement):
                 cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
                 if cur_d is not None:
@@ -615,61 +681,249 @@ class ToolController(QtCore.QObject):
                         bar_d,
                         canvas_h,
                         dpr,
-                        preview_color,
+                        gc,
                         is_dark,
+                        linewidth=elem.linewidth,
+                        fontsize=elem.fontsize,
+                        box_visible=elem.box_visible,
+                        box_outline=elem.box_outline,
                         decimals=elem.decimals,
                         pct_decimals=elem.pct_decimals,
                         display_mode=elem.display_mode,
                         label_text=elem.label_text,
                     )
             elif isinstance(elem, PolylineElement) and rk == "redraw" and self._points:
-                self._draw_polyline_preview(painter, ax, self._points, (tx, ty), canvas_h, dpr, preview_color)
-        elif kind == "hline":
-            painter.drawLine(QtCore.QLineF(st.ax_x0, ty, st.ax_x1, ty))
-        elif kind == "vline":
-            painter.drawLine(QtCore.QLineF(tx, st.ax_y0, tx, st.ax_y1))
-        elif kind == "point":
-            painter.setBrush(preview_color)
-            painter.drawEllipse(QtCore.QPointF(tx, ty), 4.5, 4.5)
-        elif kind == "text":
-            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-            painter.drawRect(QtCore.QRectF(tx - 4.0, ty - 20.0, 48.0, 24.0))
-        elif kind == "axline" and self._points:
-            self._draw_extended_line(painter, ax, self._points[0], (tx, ty), st, canvas_h, dpr)
-        elif kind == "polyline" and self._points:
-            self._draw_polyline_preview(painter, ax, self._points, (tx, ty), canvas_h, dpr, preview_color)
-        elif kind == "callout" and self._points:
-            ap = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
-            if ap is not None:
-                painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
-                painter.setBrush(preview_color)
-                painter.drawEllipse(QtCore.QPointF(ap[0], ap[1]), 3.5, 3.5)
-        elif kind in ("measure_v", "measure_h") and self._points:
-            orientation = "vertical" if kind == "measure_v" else "horizontal"
-            if len(self._points) == 1:
+                pts_qt = [data_to_qt(ax, x, y, canvas_h, dpr) for x, y in self._points]
+                pts_qt = [p for p in pts_qt if p is not None]
+                pts_qt.append((tx, ty))
+                self._draw_ghost_polyline(
+                    painter, pts_qt, gc, elem.linewidth, elem.linestyle, elem.marker, elem.markersize, elem.closed
+                )
+        else:
+            gc = self._ghost_color(default_col, 1.0)
+            if kind == "hline":
+                painter.setPen(QtGui.QPen(gc, 1.5, QtCore.Qt.PenStyle.DashLine))
+                painter.drawLine(QtCore.QLineF(st.ax_x0, ty, st.ax_x1, ty))
+            elif kind == "vline":
+                painter.setPen(QtGui.QPen(gc, 1.5, QtCore.Qt.PenStyle.DashLine))
+                painter.drawLine(QtCore.QLineF(tx, st.ax_y0, tx, st.ax_y1))
+            elif kind == "point":
+                self._draw_ghost_marker(painter, tx, ty, "o", 7.0, gc)
+            elif kind == "text":
+                self._draw_ghost_box_text(
+                    painter, tx, ty, "Note", 10.0, gc, is_dark, box_visible=True, ha="left", va="bottom"
+                )
+            elif kind == "axline" and self._points:
+                painter.setPen(QtGui.QPen(gc, 1.5, QtCore.Qt.PenStyle.DashLine))
+                self._draw_extended_line(painter, ax, self._points[0], (tx, ty), st, canvas_h, dpr)
+                p1_qt = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
+                if p1_qt is not None:
+                    self._draw_ghost_marker(painter, p1_qt[0], p1_qt[1], "o", 5.0, gc)
+            elif kind == "polyline" and self._points:
+                pts_qt = [data_to_qt(ax, x, y, canvas_h, dpr) for x, y in self._points]
+                pts_qt = [p for p in pts_qt if p is not None]
+                pts_qt.append((tx, ty))
+                self._draw_ghost_polyline(painter, pts_qt, gc, 1.8, "-", "o", 4.5, closed=False)
+            elif kind == "callout" and self._points:
                 ap = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
                 if ap is not None:
-                    painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
-                    painter.setBrush(preview_color)
-                    painter.drawEllipse(QtCore.QPointF(ap[0], ap[1]), 3.5, 3.5)
-            else:
-                cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
-                if cur_d is not None:
-                    bar_d = cur_d[0] if orientation == "vertical" else cur_d[1]
-                    self._draw_measurement_preview(
-                        painter,
-                        ax,
-                        orientation,
-                        self._points[0],
-                        self._points[1],
-                        bar_d,
-                        canvas_h,
-                        dpr,
-                        preview_color,
-                        is_dark,
+                    self._draw_ghost_arrow(painter, ap, (tx, ty), gc, 1.4, "->")
+                    lbl = f"({self._points[0][0]:.3f}, {self._points[0][1]:.3f})"
+                    self._draw_ghost_box_text(
+                        painter, tx, ty, lbl, 9.5, gc, is_dark, box_visible=True, ha="left", va="bottom"
                     )
+            elif kind in ("measure_v", "measure_h") and self._points:
+                orientation = "vertical" if kind == "measure_v" else "horizontal"
+                if len(self._points) == 1:
+                    ap = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
+                    if ap is not None:
+                        painter.setPen(QtGui.QPen(gc, 1.5, QtCore.Qt.PenStyle.DashLine))
+                        painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
+                        self._draw_ghost_marker(painter, ap[0], ap[1], "o", 4.5, gc)
+                else:
+                    cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                    if cur_d is not None:
+                        bar_d = cur_d[0] if orientation == "vertical" else cur_d[1]
+                        self._draw_measurement_preview(
+                            painter,
+                            ax,
+                            orientation,
+                            self._points[0],
+                            self._points[1],
+                            bar_d,
+                            canvas_h,
+                            dpr,
+                            gc,
+                            is_dark,
+                        )
 
         painter.restore()
+
+    @staticmethod
+    def _ghost_color(color_str: str, base_alpha: float = 1.0) -> QtGui.QColor:
+        c = QtGui.QColor(color_str)
+        c.setAlphaF(max(0.15, min(1.0, float(base_alpha) * 0.85)))
+        return c
+
+    @staticmethod
+    def _draw_ghost_marker(
+        painter: QtGui.QPainter,
+        x: float,
+        y: float,
+        marker: str,
+        markersize: float,
+        color: QtGui.QColor,
+    ):
+        if marker == "None":
+            return
+        r = 2.0 if marker == "." else max(2.2, float(markersize) * 0.55)
+        painter.save()
+        painter.setPen(QtGui.QPen(color, 1.4))
+        painter.setBrush(color if marker in ("o", "s", "^", "D", ".") else QtCore.Qt.BrushStyle.NoBrush)
+        if marker in ("o", "."):
+            painter.drawEllipse(QtCore.QPointF(x, y), r, r)
+        elif marker == "s":
+            painter.drawRect(QtCore.QRectF(x - r, y - r, r * 2.0, r * 2.0))
+        elif marker == "^":
+            painter.drawPolygon(
+                QtGui.QPolygonF(
+                    [QtCore.QPointF(x, y - r), QtCore.QPointF(x + r, y + r * 0.8), QtCore.QPointF(x - r, y + r * 0.8)]
+                )
+            )
+        elif marker == "D":
+            painter.drawPolygon(
+                QtGui.QPolygonF(
+                    [QtCore.QPointF(x, y - r), QtCore.QPointF(x + r, y), QtCore.QPointF(x, y + r), QtCore.QPointF(x - r, y)]
+                )
+            )
+        elif marker == "x":
+            painter.drawLines([QtCore.QLineF(x - r, y - r, x + r, y + r), QtCore.QLineF(x - r, y + r, x + r, y - r)])
+        elif marker == "+":
+            painter.drawLines([QtCore.QLineF(x - r, y, x + r, y), QtCore.QLineF(x, y - r, x, y + r)])
+        else:
+            painter.drawEllipse(QtCore.QPointF(x, y), r, r)
+        painter.restore()
+
+    @staticmethod
+    def _draw_ghost_box_text(
+        painter: QtGui.QPainter,
+        x: float,
+        y: float,
+        text: str,
+        fontsize: float,
+        color: QtGui.QColor,
+        is_dark: bool,
+        box_visible: bool = True,
+        box_outline: bool = True,
+        ha: str = "left",
+        va: str = "bottom",
+    ):
+        painter.save()
+        font = QtGui.QFont()
+        font.setPointSizeF(max(6.0, float(fontsize)))
+        painter.setFont(font)
+        fm = QtGui.QFontMetrics(font)
+        align = QtCore.Qt.AlignmentFlag.AlignCenter if ha == "center" else QtCore.Qt.AlignmentFlag.AlignLeft
+        rect = fm.boundingRect(
+            QtCore.QRect(0, 0, 320, 180),
+            align,
+            text,
+        )
+        pad_x = 6.0 if box_visible else 1.0
+        pad_y = 3.5 if box_visible else 1.0
+        w = float(rect.width()) + pad_x * 2.0
+        h = float(rect.height()) + pad_y * 2.0
+
+        if ha == "center":
+            rx = x - w * 0.5
+        elif ha == "right":
+            rx = x - w
+        else:
+            rx = x
+        if va == "center":
+            ry = y - h * 0.5
+        elif va == "top":
+            ry = y
+        else:
+            ry = y - h
+
+        box_rect = QtCore.QRectF(rx, ry, w, h)
+        if box_visible:
+            bg = QtGui.QColor(15, 23, 42, 220) if is_dark else QtGui.QColor(255, 255, 255, 228)
+            painter.setBrush(bg)
+            if box_outline:
+                edge = QtGui.QColor("#475569") if is_dark else QtGui.QColor("#CBD5E1")
+                edge.setAlphaF(color.alphaF())
+                painter.setPen(QtGui.QPen(edge, 0.9))
+            else:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(box_rect, 4.0, 4.0)
+        painter.setPen(color)
+        text_rect = QtCore.QRectF(rx + pad_x, ry + pad_y, w - pad_x * 2.0, h - pad_y * 2.0)
+        painter.drawText(text_rect, align | QtCore.Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
+
+    @staticmethod
+    def _draw_ghost_arrow(
+        painter: QtGui.QPainter,
+        p_start: tuple[float, float],
+        p_end: tuple[float, float],
+        color: QtGui.QColor,
+        linewidth: float,
+        arrowstyle: str,
+    ):
+        painter.save()
+        painter.setPen(QtGui.QPen(color, max(0.8, float(linewidth))))
+        painter.drawLine(QtCore.QLineF(p_start[0], p_start[1], p_end[0], p_end[1]))
+        dx = p_start[0] - p_end[0]
+        dy = p_start[1] - p_end[1]
+        length = math.hypot(dx, dy)
+        if arrowstyle != "-" and length >= 8.0:
+            ux, uy = dx / length, dy / length
+            ah = 8.0 if arrowstyle in ("-|>", "fancy") else 6.5
+            aw = 4.2 if arrowstyle in ("-|>", "fancy") else 3.5
+
+            def _head(tip, sdx, sdy):
+                bx = tip[0] - sdx * ah
+                by = tip[1] - sdy * ah
+                p_l = QtCore.QPointF(bx - sdy * aw, by + sdx * aw)
+                p_r = QtCore.QPointF(bx + sdy * aw, by - sdx * aw)
+                if arrowstyle in ("-|>", "fancy"):
+                    painter.setBrush(color)
+                    painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(tip[0], tip[1]), p_l, p_r]))
+                else:
+                    painter.drawLine(QtCore.QLineF(tip[0], tip[1], p_l.x(), p_l.y()))
+                    painter.drawLine(QtCore.QLineF(tip[0], tip[1], p_r.x(), p_r.y()))
+
+            if arrowstyle == "<->":
+                _head(p_start, ux, uy)
+                _head(p_end, -ux, -uy)
+            else:
+                _head(p_start, ux, uy)
+        painter.restore()
+
+    @classmethod
+    def _draw_ghost_polyline(
+        cls,
+        painter: QtGui.QPainter,
+        pts_qt: list[tuple[float, float]],
+        color: QtGui.QColor,
+        linewidth: float,
+        linestyle: str,
+        marker: str,
+        markersize: float,
+        closed: bool = False,
+    ):
+        if not pts_qt:
+            return
+        draw_pts = [*pts_qt, pts_qt[0]] if closed and len(pts_qt) >= 3 else pts_qt
+        if len(draw_pts) >= 2:
+            painter.save()
+            painter.setPen(QtGui.QPen(color, max(0.8, float(linewidth)), qt_pen_style(linestyle)))
+            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(p[0], p[1]) for p in draw_pts]))
+            painter.restore()
+        for px, py in pts_qt:
+            cls._draw_ghost_marker(painter, px, py, marker, markersize, color)
 
     @staticmethod
     def _draw_extended_line(painter, ax, p1_data, p2_qt, st, canvas_h, dpr):
@@ -687,24 +941,9 @@ class ToolController(QtCore.QObject):
             QtCore.QLineF(p1[0] - ux * span, p1[1] - uy * span, p1[0] + ux * span, p1[1] + uy * span)
         )
 
-    @staticmethod
-    def _draw_polyline_preview(painter, ax, points_data, cur_qt, canvas_h, dpr, color):
-        pts = [
-            data_to_qt(ax, x, y, canvas_h, dpr)
-            for x, y in points_data
-        ]
-        pts = [p for p in pts if p is not None]
-        if not pts:
-            return
-        qpts = [QtCore.QPointF(p[0], p[1]) for p in pts]
-        qpts.append(QtCore.QPointF(cur_qt[0], cur_qt[1]))
-        painter.drawPolyline(QtGui.QPolygonF(qpts))
-        painter.setBrush(color)
-        for p in pts:
-            painter.drawEllipse(QtCore.QPointF(p[0], p[1]), 3.0, 3.0)
-
-    @staticmethod
+    @classmethod
     def _draw_measurement_preview(
+        cls,
         painter,
         ax,
         orientation: str,
@@ -715,6 +954,10 @@ class ToolController(QtCore.QObject):
         dpr: float,
         color: QtGui.QColor,
         is_dark: bool,
+        linewidth: float = 1.5,
+        fontsize: float = 9.0,
+        box_visible: bool = True,
+        box_outline: bool = True,
         decimals: int = 3,
         pct_decimals: int = 2,
         display_mode: str = "both",
@@ -722,7 +965,8 @@ class ToolController(QtCore.QObject):
     ):
         xr, yr = ref_d
         xs, ys = study_d
-        if orientation == "vertical":
+        vertical = orientation == "vertical"
+        if vertical:
             b0 = data_to_qt(ax, bar_pos_d, yr, canvas_h, dpr)
             b1 = data_to_qt(ax, bar_pos_d, ys, canvas_h, dpr)
             w_ref = data_to_qt(ax, xr, yr, canvas_h, dpr)
@@ -739,33 +983,21 @@ class ToolController(QtCore.QObject):
         if b0 is None or b1 is None or w_ref is None or w_std is None:
             return
 
-        # Witness lines (dotted)
-        painter.setPen(QtGui.QPen(color, 1.0, QtCore.Qt.PenStyle.DotLine))
+        # Witness lines (dotted, matching MeasurementElement.apply)
+        w_color = QtGui.QColor(color)
+        w_color.setAlphaF(color.alphaF() * 0.75)
+        painter.setPen(QtGui.QPen(w_color, max(0.8, linewidth * 0.65), QtCore.Qt.PenStyle.DotLine))
         painter.drawLine(QtCore.QLineF(w_ref[0], w_ref[1], b0[0], b0[1]))
         painter.drawLine(QtCore.QLineF(w_std[0], w_std[1], b1[0], b1[1]))
 
         # Anchor dots
-        painter.setBrush(color)
-        painter.drawEllipse(QtCore.QPointF(w_ref[0], w_ref[1]), 3.0, 3.0)
-        painter.drawEllipse(QtCore.QPointF(w_std[0], w_std[1]), 3.0, 3.0)
+        cls._draw_ghost_marker(painter, w_ref[0], w_ref[1], "o", 3.5, color)
+        cls._draw_ghost_marker(painter, w_std[0], w_std[1], "o", 3.5, color)
 
         # Dimension bar & arrowheads
-        painter.setPen(QtGui.QPen(color, 1.6, QtCore.Qt.PenStyle.DashLine))
-        painter.drawLine(QtCore.QLineF(b0[0], b0[1], b1[0], b1[1]))
-        dx = b1[0] - b0[0]
-        dy = b1[1] - b0[1]
-        length = (dx * dx + dy * dy) ** 0.5
-        if length >= 12.0:
-            ux, uy = dx / length, dy / length
-            ah, aw = 6.0, 3.5
-            painter.setPen(QtGui.QPen(color, 1.4))
-            for tip, sign in ((b0, 1.0), (b1, -1.0)):
-                bx = tip[0] + sign * ux * ah
-                by = tip[1] + sign * uy * ah
-                painter.drawLine(QtCore.QLineF(tip[0], tip[1], bx - uy * aw, by + ux * aw))
-                painter.drawLine(QtCore.QLineF(tip[0], tip[1], bx + uy * aw, by - ux * aw))
+        cls._draw_ghost_arrow(painter, b0, b1, color, linewidth, "<->")
 
-        # Live two-line readout pill
+        # Live formatted readout pill / label
         mid_qt = data_to_qt(ax, mid_d[0], mid_d[1], canvas_h, dpr)
         if mid_qt is None:
             return
@@ -778,26 +1010,28 @@ class ToolController(QtCore.QObject):
             display_mode=display_mode,
             label_text=label_text,
         )
-        font = QtGui.QFont()
-        font.setPointSize(8)
-        painter.setFont(font)
-        fm = QtGui.QFontMetrics(font)
-        rect = fm.boundingRect(
-            QtCore.QRect(0, 0, 220, 80),
-            QtCore.Qt.AlignmentFlag.AlignCenter,
-            text,
-        )
-        pill = QtCore.QRectF(
-            mid_qt[0] - rect.width() / 2.0 - 7.0,
-            mid_qt[1] - rect.height() / 2.0 - 4.0,
-            rect.width() + 14.0,
-            rect.height() + 8.0,
-        )
-        bg = QtGui.QColor(15, 23, 42, 225) if is_dark else QtGui.QColor(255, 255, 255, 235)
-        painter.setBrush(bg)
-        painter.setPen(QtGui.QPen(color, 1.0))
-        painter.drawRoundedRect(pill, 4.0, 4.0)
-        painter.drawText(pill, QtCore.Qt.AlignmentFlag.AlignCenter, text)
+        if box_visible:
+            cls._draw_ghost_box_text(
+                painter,
+                mid_qt[0],
+                mid_qt[1],
+                text,
+                fontsize,
+                color,
+                is_dark,
+                box_visible=True,
+                box_outline=box_outline,
+                ha="center",
+                va="center",
+            )
+        else:
+            ox = 6.0 if vertical else 0.0
+            oy = 0.0 if vertical else -6.0
+            ha = "left" if vertical else "center"
+            va = "center" if vertical else "bottom"
+            cls._draw_ghost_box_text(
+                painter, mid_qt[0] + ox, mid_qt[1] + oy, text, fontsize, color, is_dark, box_visible=False, ha=ha, va=va
+            )
 
     def release(self):
         self.cancel()

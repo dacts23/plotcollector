@@ -567,3 +567,118 @@ def test_magnifier_zoom_refreshes_snap_and_coord_label_without_mouse_move(qapp):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_snap_intersection_at_high_zoom_and_construction_lines():
+    from plotcollector.elements import AxLineElement, HLineElement, VLineElement
+
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 10.0)
+    ax.plot([0.0, 10.0], [0.0, 10.0])
+    hl = HLineElement(ax, 5.0)
+    vl = VLineElement(ax, 5.0)
+    al = AxLineElement(ax, (0.0, 2.0), (10.0, 8.0))
+    hl.apply()
+    vl.apply()
+    al.apply()
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+    size = QtCore.QSize(600, 400)
+
+    # HLine x VLine intersection at (5, 5) must stay locked at 6x, 16x, and 32x with 1.0 px offset
+    ix, iy = _data_to_qt(ax, 5.0, 5.0, 400)
+    for zoom in (6.0, 16.0, 32.0):
+        res = find_snap(fig, ix + 1.0, iy, size, 1.0, cache, mode="ALL", zoom=zoom)
+        assert res is not None and res.kind == "intersection", f"Missed intersection at zoom={zoom}"
+        assert res.x_data == pytest.approx(5.0, abs=1e-5)
+        assert res.y_data == pytest.approx(5.0, abs=1e-5)
+
+    # AxLine x diagonal curve y=x -> 0.6x + 2 = x -> (5, 5)
+    res_ax = find_snap(fig, ix - 1.0, iy + 0.5, size, 1.0, cache, mode="LINE", zoom=16.0)
+    assert res_ax is not None and res_ax.kind == "intersection"
+    assert res_ax.x_data == pytest.approx(5.0, abs=1e-5)
+    assert res_ax.y_data == pytest.approx(5.0, abs=1e-5)
+    cache.release()
+
+
+def test_snap_dense_20k_crossing_curves():
+    n = 20_000
+    xs = np.linspace(0.0, 10.0, n)
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 10.0)
+    ax.plot(xs, xs)
+    ax.plot(xs, 10.0 - xs)
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+    size = QtCore.QSize(600, 400)
+
+    ix, iy = _data_to_qt(ax, 5.0, 5.0, 400)
+    res = find_snap(fig, ix + 4.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0)
+    assert res is not None and res.kind == "intersection"
+    assert res.x_data == pytest.approx(5.0, abs=1e-3)
+    assert res.y_data == pytest.approx(5.0, abs=1e-3)
+    cache.release()
+
+
+def test_magnifier_16x_renders_orange_intersection_glyph_at_offset(qapp):
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, 10)
+    ax.plot([0, 10], [0, 10], color="black")
+    ax.plot([0, 10], [10, 0], color="black")
+
+    viewer = pc._Viewer(pc._take_figures())
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.flush_resize()
+    qapp.processEvents()
+
+    ix, iy = _data_to_qt(ax, 5.0, 5.0, canvas.height(), canvas.device_pixel_ratio)
+    pos = QtCore.QPointF(ix + 1.5, iy)
+    canvas.tool_overlay.activate()
+    canvas.magnifier.activate(pos)
+    canvas.magnifier.step_zoom(3)
+    assert canvas.magnifier.zoom == 16.0
+    canvas.tool_overlay.update_cursor(pos)
+    qapp.processEvents()
+
+    assert canvas.tool_overlay.snap_result is not None
+    assert canvas.tool_overlay.snap_result.kind == "intersection"
+    rgba = _image_to_rgba(canvas.grab().toImage())
+    # Vivid orange #FF6B00 inside lens
+    orange = (rgba[:, :, 0] > 210) & (rgba[:, :, 1] > 70) & (rgba[:, :, 1] < 150) & (rgba[:, :, 2] < 45)
+    assert np.any(orange), "Expected high-contrast orange intersection glyph inside 16x lens"
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_snap_50k_lissajous_self_intersection_is_fast():
+    t = np.linspace(0.0, 100.0 * np.pi, 50_000)
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot(np.sin(3.0 * t), np.sin(4.0 * t))
+    ax.set_xlim(-1.2, 1.2)
+    ax.set_ylim(-1.2, 1.2)
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+    cache.get_line_index(ax, ax.get_lines()[0])
+    deadline = time.perf_counter() + 5.0
+    while time.perf_counter() < deadline:
+        idx, pending = cache.get_line_index(ax, ax.get_lines()[0])
+        if idx is not None and not pending:
+            break
+        time.sleep(0.01)
+
+    size = QtCore.QSize(600, 400)
+    # Warm-up
+    res = find_snap(fig, 300.0, 200.0, size, 1.0, cache, mode="ALL")
+    t0 = time.perf_counter()
+    for _ in range(10):
+        res = find_snap(fig, 300.0, 200.0, size, 1.0, cache, mode="ALL")
+    avg_ms = (time.perf_counter() - t0) * 100.0
+    cache.release()
+    assert res is not None and res.kind == "intersection"
+    assert avg_ms < 5.0, f"50k Lissajous find_snap averaged {avg_ms:.2f}ms"

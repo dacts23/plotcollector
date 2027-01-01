@@ -13,6 +13,7 @@ VERTEX_PULL_PX = 5.0
 SCATTER_TIE_BIAS_PX = 2.0
 MAX_INTERSECTION_SEGS_PER_LINE = 32
 MAX_TOTAL_INTERSECTION_SEGS = 256
+MAX_CHUNK_PAIR_TESTS = 32
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 
@@ -49,6 +50,13 @@ class _LineGroup:
     sy0: np.ndarray
     sx1: np.ndarray
     sy1: np.ndarray
+    is_monotonic: bool = False
+    max_chunks: int = MAX_INTERSECTION_SEGS_PER_LINE
+    chunk_bounds: list[tuple[int, int]] | None = None
+    cb_x0: np.ndarray | None = None
+    cb_y0: np.ndarray | None = None
+    cb_x1: np.ndarray | None = None
+    cb_y1: np.ndarray | None = None
 
 
 def cycle_snap_mode(current: str, step: int = 1) -> str:
@@ -132,8 +140,6 @@ def _segment_intersections(
 
     valid = np.abs(denom) >= 1e-10
     if same_line:
-        idx_i = np.arange(na)[:, None]
-        idx_j = np.arange(nb)[None, :]
         # Skip duplicate/self pairs and consecutive segments that share an endpoint vertex.
         shares_ep = (
             ((np.abs(a_qx0[:, None] - b_qx0[None, :]) < 1e-12) & (np.abs(a_qy0[:, None] - b_qy0[None, :]) < 1e-12))
@@ -141,7 +147,11 @@ def _segment_intersections(
             | ((np.abs(a_qx1[:, None] - b_qx0[None, :]) < 1e-12) & (np.abs(a_qy1[:, None] - b_qy0[None, :]) < 1e-12))
             | ((np.abs(a_qx1[:, None] - b_qx1[None, :]) < 1e-12) & (np.abs(a_qy1[:, None] - b_qy1[None, :]) < 1e-12))
         )
-        valid &= (idx_j > idx_i) & ~shares_ep
+        valid &= ~shares_ep
+        if a_qx0 is b_qx0:
+            idx_i = np.arange(na)[:, None]
+            idx_j = np.arange(nb)[None, :]
+            valid &= idx_j > idx_i
     if not np.any(valid):
         return None
 
@@ -193,6 +203,152 @@ def _eval_scatter_candidates(best_scatter, ax, artist, px, py, qx, qy, cx, cy, e
     return best_scatter
 
 
+def _group_chunks(g: _LineGroup):
+    if g.chunk_bounds is not None:
+        return g.chunk_bounds, g.cb_x0, g.cb_y0, g.cb_x1, g.cb_y1
+    n = len(g.qx0)
+    if n <= g.max_chunks:
+        g.chunk_bounds = [(0, n)]
+        g.cb_x0 = np.array([min(float(np.min(g.qx0)), float(np.min(g.qx1)))], dtype=np.float64)
+        g.cb_y0 = np.array([min(float(np.min(g.qy0)), float(np.min(g.qy1)))], dtype=np.float64)
+        g.cb_x1 = np.array([max(float(np.max(g.qx0)), float(np.max(g.qx1)))], dtype=np.float64)
+        g.cb_y1 = np.array([max(float(np.max(g.qy0)), float(np.max(g.qy1)))], dtype=np.float64)
+        return g.chunk_bounds, g.cb_x0, g.cb_y0, g.cb_x1, g.cb_y1
+    n_chunks = max(1, min(g.max_chunks, n))
+    edges = np.linspace(0, n, n_chunks + 1, dtype=int)
+    chunk_bounds = []
+    cb_x0 = np.empty(n_chunks, dtype=np.float64)
+    cb_y0 = np.empty(n_chunks, dtype=np.float64)
+    cb_x1 = np.empty(n_chunks, dtype=np.float64)
+    cb_y1 = np.empty(n_chunks, dtype=np.float64)
+    for ci in range(n_chunks):
+        s, e = int(edges[ci]), int(edges[ci + 1])
+        chunk_bounds.append((s, e))
+        cb_x0[ci] = min(float(np.min(g.qx0[s:e])), float(np.min(g.qx1[s:e])))
+        cb_y0[ci] = min(float(np.min(g.qy0[s:e])), float(np.min(g.qy1[s:e])))
+        cb_x1[ci] = max(float(np.max(g.qx0[s:e])), float(np.max(g.qx1[s:e])))
+        cb_y1[ci] = max(float(np.max(g.qy0[s:e])), float(np.max(g.qy1[s:e])))
+    g.chunk_bounds = chunk_bounds
+    g.cb_x0 = cb_x0
+    g.cb_y0 = cb_y0
+    g.cb_x1 = cb_x1
+    g.cb_y1 = cb_y1
+    return chunk_bounds, cb_x0, cb_y0, cb_x1, cb_y1
+
+
+def _filter_chunk_to_box(g: _LineGroup, s: int, e: int, ox0: float, oy0: float, ox1: float, oy1: float, cx: float, cy: float, cap: int = 64):
+    ax0 = g.qx0[s:e]
+    ay0 = g.qy0[s:e]
+    ax1 = g.qx1[s:e]
+    ay1 = g.qy1[s:e]
+    mask = (
+        (np.maximum(ax0, ax1) >= ox0 - 1e-9)
+        & (np.minimum(ax0, ax1) <= ox1 + 1e-9)
+        & (np.maximum(ay0, ay1) >= oy0 - 1e-9)
+        & (np.minimum(ay0, ay1) <= oy1 + 1e-9)
+    )
+    rel = np.flatnonzero(mask)
+    if len(rel) == 0:
+        return None
+    if len(rel) > cap:
+        mx = 0.5 * (ax0[rel] + ax1[rel]) - cx
+        my = 0.5 * (ay0[rel] + ay1[rel]) - cy
+        d2 = mx * mx + my * my
+        rel = rel[np.argpartition(d2, cap)[:cap]]
+    return rel + s
+
+
+def _group_intersections(ga: _LineGroup, gb: _LineGroup, cx: float, cy: float, int_r: float, same_line: bool = False):
+    if len(ga.qx0) <= ga.max_chunks and len(gb.qx0) <= gb.max_chunks:
+        return _segment_intersections(
+            ga.qx0, ga.qy0, ga.qx1, ga.qy1,
+            gb.qx0, gb.qy0, gb.qx1, gb.qy1,
+            cx, cy, int_r, same_line=same_line,
+        )
+    ab, ax0, ay0, ax1, ay1 = _group_chunks(ga)
+    bb, bx0, by0, bx1, by1 = _group_chunks(gb)
+    overlap = (
+        (ax1[:, None] >= bx0[None, :] - 1e-9)
+        & (ax0[:, None] <= bx1[None, :] + 1e-9)
+        & (ay1[:, None] >= by0[None, :] - 1e-9)
+        & (ay0[:, None] <= by1[None, :] + 1e-9)
+    )
+    if same_line:
+        ci_arr = np.arange(len(ab))[:, None]
+        cj_arr = np.arange(len(bb))[None, :]
+        overlap &= cj_arr >= ci_arr
+    pairs = np.argwhere(overlap)
+    if len(pairs) == 0:
+        return None
+
+    qmin_x, qmax_x = cx - int_r, cx + int_r
+    qmin_y, qmax_y = cy - int_r, cy + int_r
+    ci_idx = pairs[:, 0]
+    cj_idx = pairs[:, 1]
+    ox0_arr = np.maximum(np.maximum(ax0[ci_idx], bx0[cj_idx]), qmin_x)
+    oy0_arr = np.maximum(np.maximum(ay0[ci_idx], by0[cj_idx]), qmin_y)
+    ox1_arr = np.minimum(np.minimum(ax1[ci_idx], bx1[cj_idx]), qmax_x)
+    oy1_arr = np.minimum(np.minimum(ay1[ci_idx], by1[cj_idx]), qmax_y)
+    keep = (ox0_arr <= ox1_arr + 1e-9) & (oy0_arr <= oy1_arr + 1e-9)
+    if not np.any(keep):
+        return None
+    pairs = pairs[keep]
+    ox0_arr = ox0_arr[keep]
+    oy0_arr = oy0_arr[keep]
+    ox1_arr = ox1_arr[keep]
+    oy1_arr = oy1_arr[keep]
+
+    # Test closest overlap boxes first so a hit shrinks cur_r and prunes distant pairs.
+    dx_arr = np.maximum(ox0_arr - cx, np.maximum(0.0, cx - ox1_arr))
+    dy_arr = np.maximum(oy0_arr - cy, np.maximum(0.0, cy - oy1_arr))
+    pair_dists = np.hypot(dx_arr, dy_arr)
+    order = np.argsort(pair_dists)
+
+    cur_r = int_r
+    best = None
+    tested = 0
+    for idx_o in order:
+        if float(pair_dists[idx_o]) > cur_r:
+            break
+        if tested >= MAX_CHUNK_PAIR_TESTS:
+            break
+        tested += 1
+        ci, cj = int(pairs[idx_o, 0]), int(pairs[idx_o, 1])
+        ox0 = max(float(ox0_arr[idx_o]), cx - cur_r)
+        oy0 = max(float(oy0_arr[idx_o]), cy - cur_r)
+        ox1 = min(float(ox1_arr[idx_o]), cx + cur_r)
+        oy1 = min(float(oy1_arr[idx_o]), cy + cur_r)
+        if ox0 > ox1 + 1e-9 or oy0 > oy1 + 1e-9:
+            continue
+        sa, ea = ab[ci]
+        sb, eb = bb[cj]
+        ia = _filter_chunk_to_box(ga, sa, ea, ox0, oy0, ox1, oy1, cx, cy)
+        if ia is None:
+            continue
+        if same_line and ci == cj:
+            if len(ia) < 2:
+                continue
+            aqx0, aqy0, aqx1, aqy1 = ga.qx0[ia], ga.qy0[ia], ga.qx1[ia], ga.qy1[ia]
+            hit = _segment_intersections(
+                aqx0, aqy0, aqx1, aqy1, aqx0, aqy0, aqx1, aqy1, cx, cy, cur_r, same_line=True
+            )
+        else:
+            ib = _filter_chunk_to_box(gb, sb, eb, ox0, oy0, ox1, oy1, cx, cy)
+            if ib is None:
+                continue
+            hit = _segment_intersections(
+                ga.qx0[ia], ga.qy0[ia], ga.qx1[ia], ga.qy1[ia],
+                gb.qx0[ib], gb.qy0[ib], gb.qx1[ib], gb.qy1[ib],
+                cx, cy, cur_r, same_line=same_line,
+            )
+        if hit is not None and (best is None or hit[0] < best[0]):
+            best = (hit[0], hit[1], hit[2], int(ia[hit[3]]), hit[4])
+            cur_r = best[0]
+            if cur_r <= 0.5:
+                break
+    return best
+
+
 def find_snap(
     figure,
     cx: float,
@@ -212,10 +368,16 @@ def find_snap(
         return None
 
     z = max(1.0, float(zoom))
-    eff_r = float(radius_px) / z
-    int_r = eff_r * INTERSECTION_RADIUS_FACTOR
+    if z <= 1.0:
+        eff_r = float(radius_px)
+        int_r = eff_r * INTERSECTION_RADIUS_FACTOR
+        vertex_pull = min(eff_r, VERTEX_PULL_PX)
+    else:
+        # Keep lens-space capture radii comfortable across 6x-32x zoom while isolating subpixel targets.
+        eff_r = max(1.0, min(float(radius_px), 20.0 / z))
+        int_r = max(2.0, min(float(radius_px) * 1.5, 36.0 / z))
+        vertex_pull = min(eff_r, max(0.8, 10.0 / z))
     q_r = int_r
-    vertex_pull = min(eff_r, VERTEX_PULL_PX / z)
 
     want_scatter = mode in ("ALL", "SCATTER")
     want_line = mode in ("ALL", "LINE")
@@ -389,10 +551,7 @@ def find_snap(
 
             near = np.flatnonzero(dist <= int_r)
             if len(near):
-                if len(near) > per_line_cap:
-                    near_d = dist[near]
-                    top = np.argpartition(near_d, per_line_cap)[:per_line_cap]
-                    near = near[top]
+                is_monotonic = idx is not None and idx.mode in ("monotonic_asc", "monotonic_desc")
                 line_groups.append(
                     _LineGroup(
                         ax=ax,
@@ -405,6 +564,8 @@ def find_snap(
                         sy0=sy0[near],
                         sx1=sx1[near],
                         sy1=sy1[near],
+                        is_monotonic=is_monotonic,
+                        max_chunks=max(1, int(per_line_cap)),
                     )
                 )
 
@@ -413,40 +574,14 @@ def find_snap(
         num_groups = len(line_groups)
         for i in range(num_groups):
             ga = line_groups[i]
-            # Self-intersections for a crossing polyline (even when only 2 non-adjacent segments are nearby)
-            if len(ga.qx0) >= 2:
-                hit = _segment_intersections(
-                    ga.qx0,
-                    ga.qy0,
-                    ga.qx1,
-                    ga.qy1,
-                    ga.qx0,
-                    ga.qy0,
-                    ga.qx1,
-                    ga.qy1,
-                    cx,
-                    cy,
-                    int_r,
-                    same_line=True,
-                )
+            # Self-intersections for a crossing polyline (skip monotonic-X curves which cannot self-cross)
+            if not ga.is_monotonic and len(ga.qx0) >= 2:
+                hit = _group_intersections(ga, ga, cx, cy, int_r, same_line=True)
                 if hit is not None and (best_int is None or hit[0] < best_int[0]):
                     best_int = (*hit, ga, ga.artist)
             for j in range(i + 1, num_groups):
                 gb = line_groups[j]
-                hit = _segment_intersections(
-                    ga.qx0,
-                    ga.qy0,
-                    ga.qx1,
-                    ga.qy1,
-                    gb.qx0,
-                    gb.qy0,
-                    gb.qx1,
-                    gb.qy1,
-                    cx,
-                    cy,
-                    int_r,
-                    same_line=False,
-                )
+                hit = _group_intersections(ga, gb, cx, cy, int_r, same_line=False)
                 if hit is not None and (best_int is None or hit[0] < best_int[0]):
                     best_int = (*hit, ga, gb.artist)
 

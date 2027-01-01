@@ -463,3 +463,188 @@ def test_offscreen_hline_and_vline_reject_hit_test_in_margin(qapp):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_editor_dialog_uses_grouped_sections(qapp):
+    from plotcollector.elements import MeasurementElement
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    meas = MeasurementElement(ax, "vertical", (2.0, 2.0), (5.0, 6.0), bar_pos=6.0)
+    meas.apply()
+    dlg = ElementEditorDialog(meas, parent=canvas)
+    titles = {box.title().replace("&&", "&") for box in dlg.findChildren(QtWidgets.QGroupBox)}
+    assert {"Label & Format", "Position", "Appearance"}.issubset(titles)
+    assert dlg.minimumWidth() >= 380
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_reposition_dims_original_restores_on_cancel_and_renders_ghosts(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    hl = HLineElement(ax, 4.0, alpha=0.9, show_label=True)
+    vl = VLineElement(ax, 5.0, alpha=1.0, show_label=True)
+    al = AxLineElement(ax, (1.0, 1.0), (8.0, 6.0))
+    pl = PolylineElement(ax, [(1.0, 2.0), (5.0, 7.0), (8.0, 3.0)], closed=True)
+    pt = PointElement(ax, 3.0, 3.0, marker="s", markersize=8.0, show_coords=True)
+    co = CalloutElement(ax, (2.0, 2.0), (6.0, 8.0), text="Peak {x}")
+    tx = TextElement(ax, (2.0, 7.0), text="Hello Ghost")
+    for elem in (hl, vl, al, pl, pt, co, tx):
+        elem.apply()
+        ctrl.store.add(elem)
+
+    # Check dimming on start_reposition and restore on cancel
+    ctrl.start_reposition(hl, "move")
+    assert hl.artists[0].get_alpha() < hl.alpha
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 6.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.cancel()
+    assert hl.artists[0].get_alpha() == pytest.approx(hl.alpha)
+
+    # Check dimming restore on commit
+    ctrl.start_reposition(pt, "move")
+    assert pt.artists[0].get_alpha() < pt.alpha
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 7.0, 7.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 7.0, 7.0, canvas))
+    assert pt.artists[0].get_alpha() == pytest.approx(pt.alpha)
+
+    # Smoke-render WYSIWYG ghosts for all remaining reposition modes
+    for elem, rmode in (
+        (vl, "move"),
+        (co, "move_label"),
+        (tx, "move"),
+    ):
+        ctrl.start_reposition(elem, rmode)
+        canvas.tool_overlay.update_cursor(_qt_pt(ax, 6.0, 5.0, canvas))
+        assert not canvas.grab().isNull()
+        ctrl.cancel()
+
+    # AxLine (2-click reposition)
+    ctrl.start_reposition(al, "move")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 7.0, 8.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.cancel()
+
+    # Polyline move_vertex (before & after picking vertex)
+    ctrl.start_reposition(pl, "move_vertex")
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 7.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 7.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 9.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.cancel()
+    assert pl.artists[0].get_alpha() == pytest.approx(pl.alpha)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_editor_tab10_swatches_update_color_and_cancel_reverts(qapp):
+    from plotcollector.elements import TAB10_COLORS
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    pt = PointElement(ax, 5.0, 5.0, color="#123456")
+    pt.apply()
+    dlg = ElementEditorDialog(pt, parent=canvas)
+    assert len(dlg._color_swatches) == 10
+    assert tuple(hx for hx, _btn in dlg._color_swatches) == TAB10_COLORS
+
+    target_hex, target_btn = dlg._color_swatches[2]
+    target_btn.click()
+    assert pt.color == target_hex
+
+    dlg.reject()
+    assert pt.color == "#123456"
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_multiline_text_box_outline_and_callout_no_leader_line(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    h = float(canvas.height())
+    dpr = float(canvas.device_pixel_ratio)
+
+    # TextElement: multi-line, no outline, no background box
+    tx = TextElement(ax, (2.0, 5.0), text="Line 1\nLine 2")
+    tx.apply()
+    dlg_tx = ElementEditorDialog(tx, parent=canvas)
+    assert isinstance(dlg_tx._text_edit, QtWidgets.QTextEdit)
+    dlg_tx._text_edit.setPlainText("Alpha\nBeta\nGamma")
+    assert tx.text == "Alpha\nBeta\nGamma"
+    assert tx.artists[0].get_text() == "Alpha\nBeta\nGamma"
+
+    dlg_tx._outline_chk.setChecked(False)
+    assert tx.box_outline is False
+    patch = tx.artists[0].get_bbox_patch()
+    assert patch is not None
+    assert patch.get_linewidth() == pytest.approx(0.0)
+    assert patch.get_edgecolor()[3] == pytest.approx(0.0)
+
+    dlg_tx._set("box_visible", False)
+    assert tx.artists[0].get_bbox_patch() is None
+    dlg_tx._ok()
+
+    # CalloutElement: multi-line template preserves newline, arrowstyle="None" drops arrow & leader hit-test
+    co = CalloutElement(ax, (2.0, 2.0), (7.0, 8.0), decimals=1)
+    co.apply()
+    assert co.artists[0].arrow_patch is not None
+    dlg_co = ElementEditorDialog(co, parent=canvas)
+    dlg_co._text_edit.setPlainText("Pt\n({x}, {y})")
+    assert co.formatted_text() == "Pt\n(2.0, 2.0)"
+
+    dlg_co._set("arrowstyle", "None")
+    dlg_co._set("box_outline", False)
+    canvas.draw()
+    qapp.processEvents()
+    assert co.artists[0].arrow_patch is None
+    assert co.artists[0].get_bbox_patch().get_linewidth() == pytest.approx(0.0)
+
+    # Midpoint of former leader line (4.5, 5.0) must NOT hit-test when arrowstyle == "None"
+    mid_qt = _qt_pt(ax, 4.5, 5.0, canvas)
+    assert co.hit_test(mid_qt.x(), mid_qt.y(), h, dpr) is None
+    # Label position itself still hit-tests
+    lbl_qt = _qt_pt(ax, 7.0, 8.0, canvas)
+    assert co.hit_test(lbl_qt.x(), lbl_qt.y(), h, dpr) is not None
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_switch_reposition_restores_first_and_dimming_fades_bbox_patch(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    tx = TextElement(ax, (2.0, 6.0), text="Boxed", alpha=1.0, box_visible=True)
+    co = CalloutElement(ax, (3.0, 3.0), (6.0, 7.0), text="A", arrowstyle="None", box_visible=True)
+    for elem in (tx, co):
+        elem.apply()
+        ctrl.store.add(elem)
+    canvas.draw()
+    qapp.processEvents()
+
+    # Dimming fades both artist text and its bbox patch
+    ctrl.start_reposition(tx, "move")
+    assert tx.artists[0].get_alpha() < tx.alpha
+    assert tx.artists[0].get_bbox_patch().get_alpha() < tx.alpha
+
+    # Starting reposition on a second element restores the first element's full alpha
+    ctrl.start_reposition(co, "move_label")
+    assert tx.artists[0].get_alpha() == pytest.approx(tx.alpha)
+    assert tx.artists[0].get_bbox_patch().get_alpha() == pytest.approx(min(0.92, tx.alpha))
+    assert co.artists[0].get_alpha() < co.alpha
+    assert co.artists[0].get_bbox_patch().get_alpha() < co.alpha
+    ctrl.cancel()
+
+    # Short arrowless callout rejects clicks 40 px to the right of its label
+    h = float(canvas.height())
+    dpr = float(canvas.device_pixel_ratio)
+    lbl_qt = _qt_pt(ax, 6.0, 7.0, canvas)
+    assert co.hit_test(lbl_qt.x() + 40.0, lbl_qt.y(), h, dpr) is None
+
+    viewer.close()
+    qapp.processEvents()

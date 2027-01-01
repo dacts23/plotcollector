@@ -13,6 +13,7 @@ from .spatial import (
     extract_artist_rgba,
     has_non_vector_artists,
     plot_is_dark,
+    qt_pen_style,
 )
 
 DEFAULT_RADIUS = 92
@@ -20,15 +21,6 @@ ZOOM_LEVELS = (2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0)
 DEFAULT_ZOOM_INDEX = 3
 VECTOR_DRAW_LIMIT = 1_500
 WIN_SCAN_LCTRL = 29
-
-_PEN_STYLE_MAP = {
-    "--": QtCore.Qt.PenStyle.DashLine,
-    ":": QtCore.Qt.PenStyle.DotLine,
-    "-.": QtCore.Qt.PenStyle.DashDotLine,
-    "dashed": QtCore.Qt.PenStyle.DashLine,
-    "dotted": QtCore.Qt.PenStyle.DotLine,
-    "dashdot": QtCore.Qt.PenStyle.DashDotLine,
-}
 
 
 def is_left_ctrl_event(event: QtGui.QKeyEvent) -> bool:
@@ -47,12 +39,6 @@ def is_left_ctrl_event(event: QtGui.QKeyEvent) -> bool:
 
 def _rgba_tuple_to_qcolor(rgba_u8) -> QtGui.QColor:
     return QtGui.QColor(rgba_u8[0], rgba_u8[1], rgba_u8[2], rgba_u8[3])
-
-
-def _qt_pen_style(linestyle) -> QtCore.Qt.PenStyle:
-    if isinstance(linestyle, str):
-        return _PEN_STYLE_MAP.get(linestyle, QtCore.Qt.PenStyle.SolidLine)
-    return QtCore.Qt.PenStyle.SolidLine
 
 
 def _splat_points(painter, mx, my, cx, cy, radius, rgba_uniform=None, rgba_per_point=None):
@@ -410,7 +396,7 @@ class MagnifierOverlay(QtCore.QObject):
             return
         rgba = extract_artist_rgba(line.get_color(), line.get_alpha())
         pen = QtGui.QPen(_rgba_tuple_to_qcolor(rgba), 1.3)
-        pen.setStyle(_qt_pen_style(line.get_linestyle()))
+        pen.setStyle(qt_pen_style(line.get_linestyle()))
         pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         painter.save()
         painter.setPen(pen)
@@ -459,7 +445,7 @@ class MagnifierOverlay(QtCore.QObject):
                 my1 = cy + (qy1 - cy) * zoom
                 rgba = extract_artist_rgba(line.get_color(), line.get_alpha())
                 pen = QtGui.QPen(_rgba_tuple_to_qcolor(rgba), 1.3)
-                pen.setStyle(_qt_pen_style(ls))
+                pen.setStyle(qt_pen_style(ls))
                 pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
                 painter.save()
                 painter.setPen(pen)

@@ -5,6 +5,7 @@ import threading
 import weakref
 
 import numpy as np
+from matplotlib.backends.qt_compat import QtCore
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_rgba
 
@@ -13,6 +14,21 @@ SCATTER_GRID_THRESHOLD = 2_048
 LINE_BLOCK_SIZE = 1_024
 NO_LINE_STYLES = ("None", "none", "", " ")
 NO_MARKERS = (None, "", "None", "none", " ")
+
+_PEN_STYLE_MAP = {
+    "--": QtCore.Qt.PenStyle.DashLine,
+    ":": QtCore.Qt.PenStyle.DotLine,
+    "-.": QtCore.Qt.PenStyle.DashDotLine,
+    "dashed": QtCore.Qt.PenStyle.DashLine,
+    "dotted": QtCore.Qt.PenStyle.DotLine,
+    "dashdot": QtCore.Qt.PenStyle.DashDotLine,
+}
+
+
+def qt_pen_style(linestyle) -> QtCore.Qt.PenStyle:
+    if isinstance(linestyle, str):
+        return _PEN_STYLE_MAP.get(linestyle, QtCore.Qt.PenStyle.SolidLine)
+    return QtCore.Qt.PenStyle.SolidLine
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 _EMPTY_I64 = np.empty(0, dtype=np.int64)
