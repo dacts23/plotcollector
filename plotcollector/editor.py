@@ -2,6 +2,7 @@ from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 from .elements import (
     ARROWSTYLES,
+    BOX_SHAPES,
     LINESTYLES,
     MARKERS,
     MEASURE_DISPLAY_MODES,
@@ -307,7 +308,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
             if hasattr(element, "linewidth"):
                 app_grid.addWidget(QtWidgets.QLabel("Width"), row_idx, 0)
                 app_grid.addWidget(
-                    self._make_double_spin(element.linewidth, 0.5, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
+                    self._make_double_spin(element.linewidth, 0.25, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
                     row_idx,
                     1,
                 )
@@ -407,6 +408,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
         chk.setChecked(element.box_visible)
         chk.toggled.connect(lambda v: self._set("box_visible", v))
         layout.addWidget(chk)
+        self._box_chk = chk
         if hasattr(element, "box_outline"):
             out_chk = QtWidgets.QCheckBox("Outline")
             out_chk.setChecked(element.box_outline)
@@ -415,6 +417,32 @@ class ElementEditorDialog(QtWidgets.QDialog):
             chk.toggled.connect(out_chk.setEnabled)
             layout.addWidget(out_chk)
             self._outline_chk = out_chk
+            if hasattr(element, "box_linewidth"):
+                lw_spin = self._make_double_spin(
+                    element.box_linewidth, 0.25, 5.0, 2, 0.25, lambda v: self._set("box_linewidth", v)
+                )
+                lw_spin.setToolTip("Box outline width")
+                lw_spin.setEnabled(bool(element.box_visible and element.box_outline))
+                chk.toggled.connect(lambda v, s=lw_spin, oc=out_chk: s.setEnabled(bool(v and oc.isChecked())))
+                out_chk.toggled.connect(lambda v, s=lw_spin, c=chk: s.setEnabled(bool(v and c.isChecked())))
+                layout.addWidget(lw_spin)
+                self._outline_width_spin = lw_spin
+        if hasattr(element, "box_shape"):
+            shape_combo = QtWidgets.QComboBox()
+            for key, label in BOX_SHAPES:
+                shape_combo.addItem(label, key)
+            cur_idx = next(
+                (i for i, (k, _l) in enumerate(BOX_SHAPES) if k == element.box_shape),
+                0,
+            )
+            shape_combo.setCurrentIndex(cur_idx)
+            shape_combo.setEnabled(bool(element.box_visible))
+            shape_combo.currentIndexChanged.connect(
+                lambda idx, c=shape_combo: self._set("box_shape", c.itemData(idx))
+            )
+            chk.toggled.connect(shape_combo.setEnabled)
+            layout.addWidget(shape_combo)
+            self._box_shape_combo = shape_combo
 
     @staticmethod
     def _make_double_spin(value, lo, hi, decimals, step, on_change):

@@ -682,3 +682,116 @@ def test_snap_50k_lissajous_self_intersection_is_fast():
     cache.release()
     assert res is not None and res.kind == "intersection"
     assert avg_ms < 5.0, f"50k Lissajous find_snap averaged {avg_ms:.2f}ms"
+
+
+def test_snap_five_tier_hierarchy_sparse_vertex_and_hysteresis():
+    from plotcollector.elements import PointElement, PolylineElement
+
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 10.0)
+    ax.plot([0.0, 10.0], [0.0, 10.0])
+    ax.plot([0.0, 10.0], [10.0, 0.0])
+    fig.canvas.draw()
+    size = QtCore.QSize(600, 400)
+    ix, iy = _data_to_qt(ax, 5.0, 5.0, 400)
+
+    # Scatter dot sitting directly at cursor (20 px from intersection (5, 5))
+    dot_d = ax.transData.inverted().transform((ix + 20.0, 400.0 - iy))
+    ax.scatter([dot_d[0]], [dot_d[1]], s=20)
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+
+    # T1 intersection pulls from 20 px at 1x even over a 0 px scatter dot
+    r_int = find_snap(fig, ix + 20.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0)
+    assert r_int is not None and r_int.kind == "intersection"
+
+    # T1 hysteresis holds lock at 26 px (<= 24 * 1.2 = 28.8 px), drops past 30 px
+    r_hold = find_snap(fig, ix + 26.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0, prev_snap=r_int)
+    assert r_hold is not None and r_hold.kind == "intersection"
+    r_drop = find_snap(fig, ix + 30.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0, prev_snap=r_int)
+    assert r_drop is None or r_drop.kind != "intersection"
+
+    # T1 pulls from 2.5 px at 16x zoom (40 lens-px <= 42 lens-px)
+    r_int_z = find_snap(fig, ix + 2.5, iy, size, 1.0, cache, mode="ALL", zoom=16.0)
+    assert r_int_z is not None and r_int_z.kind == "intersection"
+
+    # T2 construction PointElement beats a closer background scatter dot
+    fig2, ax2 = plt.subplots(figsize=(6, 4), dpi=100)
+    ax2.set_xlim(0.0, 10.0)
+    ax2.set_ylim(0.0, 10.0)
+    mp = PointElement(ax2, 5.0, 5.0)
+    mp.apply()
+    pl = PolylineElement(ax2, [(1.0, 8.0), (5.0, 8.0), (8.0, 6.0)], marker="None")
+    pl.apply()
+    fig2.canvas.draw()
+    mpx, mpy = _data_to_qt(ax2, 5.0, 5.0, 400)
+    near_sc = ax2.transData.inverted().transform((mpx + 8.0, 400.0 - mpy))
+    ax2.scatter([near_sc[0]], [near_sc[1]], s=20)
+    fig2.canvas.draw()
+    r_t2 = find_snap(fig2, mpx + 8.0, mpy, size, 1.0, cache, mode="ALL")
+    assert r_t2 is not None and r_t2.is_markup is True and r_t2.kind == "scatter"
+    r_t2_sc = find_snap(fig2, mpx + 8.0, mpy, size, 1.0, cache, mode="SCATTER")
+    assert r_t2_sc is not None and r_t2_sc.is_markup is True and r_t2_sc.kind == "scatter"
+
+    # T2 PolylineElement vertex wins in LINE and ALL modes
+    pvx, pvy = _data_to_qt(ax2, 5.0, 8.0, 400)
+    r_pv = find_snap(fig2, pvx + 6.0, pvy, size, 1.0, cache, mode="LINE")
+    assert r_pv is not None and r_pv.is_markup is True and r_pv.kind == "line_vertex"
+
+    # T3 sparse gating: dense 4,000-pt sin(x) snaps as "line" (not fake "line_vertex") at 1x
+    fig3, ax3 = plt.subplots(figsize=(6, 4), dpi=100)
+    ax3.set_xlim(0.0, 10.0)
+    ax3.set_ylim(-2.0, 2.0)
+    xs = np.linspace(0.0, 10.0, 4000)
+    ax3.plot(xs, np.sin(xs))
+    fig3.canvas.draw()
+    mid_x, mid_y = _data_to_qt(ax3, 5.0, float(np.sin(5.0)), 400)
+    r_dense = find_snap(fig3, mid_x, mid_y + 1.0, size, 1.0, cache, mode="ALL", zoom=1.0)
+    assert r_dense is not None and r_dense.kind == "line"
+
+    # T4 vs T5 core + bias: scatter at 3 px beats line at 0.5 px; scatter at 8 px loses to line at 1 px
+    fig4, ax4 = plt.subplots(figsize=(6, 4), dpi=100)
+    ax4.set_xlim(0.0, 10.0)
+    ax4.set_ylim(0.0, 10.0)
+    ax4.plot([0.0, 10.0], [5.0, 5.0])
+    fig4.canvas.draw()
+    lx, ly = _data_to_qt(ax4, 5.0, 5.0, 400)
+    d3 = ax4.transData.inverted().transform((lx, 400.0 - (ly + 3.0)))
+    d8 = ax4.transData.inverted().transform((lx + 60.0, 400.0 - (ly - 8.0)))
+    ax4.scatter([d3[0], d8[0]], [d3[1], d8[1]], s=20)
+    fig4.canvas.draw()
+    r_core = find_snap(fig4, lx, ly + 0.5, size, 1.0, cache, mode="ALL")
+    assert r_core is not None and r_core.kind == "scatter"
+    r_outer = find_snap(fig4, lx + 60.0, ly - 1.0, size, 1.0, cache, mode="ALL")
+    assert r_outer is not None and r_outer.kind == "line"
+    cache.release()
+
+
+def test_snap_retraced_lissajous_ignores_grazing_self_crossings():
+    t = np.linspace(0.0, 20.0 * np.pi, 20_000)
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot(np.sin(3.0 * t), np.sin(4.0 * t))
+    ax.set_xlim(-1.2, 1.2)
+    ax.set_ylim(-1.2, 1.2)
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+    size = QtCore.QSize(600, 400)
+
+    # Wait for sync/async index
+    idx, pending = cache.get_line_index(ax, ax.get_lines()[0])
+    deadline = time.perf_counter() + 5.0
+    while (idx is None or pending) and time.perf_counter() < deadline:
+        time.sleep(0.01)
+        idx, pending = cache.get_line_index(ax, ax.get_lines()[0])
+
+    # Clean outer strand far from any real crossing: t=0.05 -> (sin(0.15), sin(0.20))
+    px, py = _data_to_qt(ax, float(np.sin(0.15)), float(np.sin(0.20)), 400)
+    r_strand = find_snap(fig, px, py, size, 1.0, cache, mode="ALL", zoom=1.0)
+    assert r_strand is not None and r_strand.kind == "line"
+
+    # Real crossing near origin (0, 0) still snaps as intersection
+    ix, iy = _data_to_qt(ax, 0.0, 0.0, 400)
+    r_cross = find_snap(fig, ix + 2.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0)
+    assert r_cross is not None and r_cross.kind == "intersection"
+    cache.release()

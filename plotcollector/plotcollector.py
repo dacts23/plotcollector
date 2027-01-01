@@ -1,3 +1,4 @@
+import io
 import sys
 
 import matplotlib.pyplot as plt
@@ -1081,6 +1082,10 @@ class _Viewer(QtWidgets.QMainWindow):
             "Customize plot", "Edit axis, curve, and image parameters"
         )
         self._btn_save = self._make_tool_btn("Save figure", "Export figure")
+        self._btn_copy = self._make_tool_btn("Copy figure", "Copy figure to clipboard")
+        self._btn_clear_markup = self._make_tool_btn(
+            "Clear all markup", "Delete all markup elements"
+        )
 
         self._btn_home.clicked.connect(lambda: self._call_mpl("home"))
         self._btn_back.clicked.connect(lambda: self._call_mpl("back"))
@@ -1095,6 +1100,8 @@ class _Viewer(QtWidgets.QMainWindow):
             lambda: self._call_mpl("edit_parameters")
         )
         self._btn_save.clicked.connect(lambda: self._call_mpl("save_figure"))
+        self._btn_copy.clicked.connect(self._copy_figure_to_clipboard)
+        self._btn_clear_markup.clicked.connect(self._clear_all_markup)
 
         self._plot_toolbar_buttons = {
             "home": self._btn_home,
@@ -1113,8 +1120,10 @@ class _Viewer(QtWidgets.QMainWindow):
         for btn in (self._btn_pan, self._btn_zoom, self._btn_snap):
             layout.addWidget(btn)
         layout.addWidget(self._make_vsep())
-        for btn in (self._btn_subplots, self._btn_customize, self._btn_save):
+        for btn in (self._btn_subplots, self._btn_customize, self._btn_save, self._btn_copy):
             layout.addWidget(btn)
+        layout.addWidget(self._make_vsep())
+        layout.addWidget(self._btn_clear_markup)
 
         layout.addStretch(1)
 
@@ -1361,6 +1370,8 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_subplots.setIcon(make_svg_icon("subplots", icon_color, 15))
         self._btn_customize.setIcon(make_svg_icon("customize", icon_color, 15))
         self._btn_save.setIcon(make_svg_icon("save", icon_color, 15))
+        self._btn_copy.setIcon(make_svg_icon("copy", icon_color, 15))
+        self._btn_clear_markup.setIcon(make_svg_icon("trash", icon_color, 15))
         self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color, 15))
         self._btn_theme.setIcon(
             make_svg_icon("moon" if theme_name == "light" else "sun", icon_color, 15)
@@ -1508,6 +1519,22 @@ class _Viewer(QtWidgets.QMainWindow):
         page.setGeometry(rect)
         page.canvas.prefetch(rect.size())
 
+    def _deactivate_pan_zoom(self) -> bool:
+        if self._current_page is None:
+            return False
+        changed = False
+        actions = getattr(self._current_page.toolbar, "_actions", {})
+        for key in ("pan", "zoom"):
+            action = actions.get(key)
+            if action is not None and action.isChecked():
+                method = getattr(self._current_page.toolbar, key, None)
+                if method is not None:
+                    method()
+                    changed = True
+        if changed:
+            self._sync_toolbar_state()
+        return changed
+
     def _toggle_snap_tool(self):
         if self._current_page is None:
             return
@@ -1516,16 +1543,53 @@ class _Viewer(QtWidgets.QMainWindow):
             canvas.tool_controller.cancel()
             self._sync_toolbar_state()
             return
-        actions = getattr(self._current_page.toolbar, "_actions", {})
-        for key in ("pan", "zoom"):
-            action = actions.get(key)
-            if action is not None and action.isChecked():
-                method = getattr(self._current_page.toolbar, key, None)
-                if method is not None:
-                    method()
+        self._deactivate_pan_zoom()
         canvas.tool_overlay.snap_mode = self._snap_mode
         canvas.tool_controller.start_tool("inspect")
         self._sync_toolbar_state()
+
+    def _copy_figure_to_clipboard(self):
+        if self._current_page is None:
+            return
+        canvas = self._current_page.canvas
+        ctrl = canvas.tool_controller
+        if ctrl.mode == "reposition":
+            ctrl.cancel()
+        canvas.flush_resize()
+        canvas.draw()
+        buf = io.BytesIO()
+        canvas.figure.savefig(
+            buf,
+            format="png",
+            dpi=canvas.figure.dpi,
+            facecolor=canvas.figure.get_facecolor(),
+        )
+        img = QtGui.QImage.fromData(buf.getvalue(), "PNG")
+        if not img.isNull():
+            QtWidgets.QApplication.clipboard().setImage(img)
+            self._coord_lbl.setText("Copied to clipboard")
+
+    def _clear_all_markup(self):
+        if self._current_page is None:
+            return
+        ctrl = self._current_page.canvas.tool_controller
+        count = len(ctrl.store.elements)
+        if count == 0:
+            self._coord_lbl.setText("No markup to clear")
+            return
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Clear All Markup",
+            f"Delete all {count} markup element{'s' if count != 1 else ''} on this plot?",
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+            ctrl.cancel()
+            ctrl.store.clear()
+            self._current_page.canvas.update()
+            self._coord_lbl.setText("Cleared all markup")
 
     def _call_mpl(self, method_name):
         if self._current_page is None:
@@ -1576,6 +1640,10 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_snap.setChecked(snap_checked)
         self._btn_snap.blockSignals(blocked)
         self._sync_toolbar_button(self._btn_snap)
+        has_page = self._current_page is not None
+        for btn in (self._btn_copy, self._btn_clear_markup):
+            btn.setEnabled(has_page)
+            self._sync_toolbar_button(btn)
 
     def _update_coord_label_from_snap(self, snap):
         if snap is None:
@@ -1663,6 +1731,20 @@ class _Viewer(QtWidgets.QMainWindow):
             controller = self._current_page.canvas.tool_controller
             key = event.key()
             if (
+                not overlay.active
+                and not self._search_input.hasFocus()
+                and key == QtCore.Qt.Key.Key_Escape
+            ):
+                actions = getattr(self._current_page.toolbar, "_actions", {})
+                if any(
+                    (a := actions.get(k)) is not None and a.isChecked()
+                    for k in ("pan", "zoom")
+                ):
+                    if etype == QtCore.QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    return self._deactivate_pan_zoom()
+            if (
                 overlay.active
                 and not self._search_input.hasFocus()
                 and key
@@ -1674,14 +1756,19 @@ class _Viewer(QtWidgets.QMainWindow):
                     QtCore.Qt.Key.Key_Enter,
                     QtCore.Qt.Key.Key_Delete,
                     QtCore.Qt.Key.Key_Backspace,
+                    QtCore.Qt.Key.Key_Space,
                 )
             ):
+                if key == QtCore.Qt.Key.Key_Space and not controller.can_toggle_axis_lock():
+                    return super().eventFilter(watched, event)
                 if etype == QtCore.QEvent.Type.ShortcutOverride:
                     event.accept()
                     return True
                 if key == QtCore.Qt.Key.Key_Escape:
                     controller.cancel()
                     return True
+                if key == QtCore.Qt.Key.Key_Space:
+                    return controller.toggle_axis_lock()
                 if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
                     return controller.on_confirm()
                 if key in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace):

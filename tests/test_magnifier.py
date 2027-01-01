@@ -668,3 +668,35 @@ def test_million_point_colormapped_scatter_paint_is_fast(qapp):
     overlay.release()
 
     assert avg_ms < 5.0, f"1M colormapped scatter paint averaged {avg_ms:.2f}ms"
+
+
+def test_markup_annotations_keep_magnifier_in_crisp_vector_mode():
+    from plotcollector.elements import CalloutElement, MeasurementElement, TextElement
+    from plotcollector.spatial import has_non_vector_artists
+
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 10.0)
+    ax.plot([0.0, 10.0], [0.0, 10.0], color="#1f77b4")
+    ax.scatter([5.0], [5.0], s=20)
+    CalloutElement(ax, (5.0, 5.0), (7.0, 7.0), text="Peak").apply()
+    TextElement(ax, (1.0, 8.0), text="Note").apply()
+    MeasurementElement(ax, "vertical", (2.0, 2.0), (4.0, 6.0), bar_pos=6.0).apply()
+    fig.canvas.draw()
+
+    assert has_non_vector_artists(ax) is False
+
+    # Confirm vector mode renders crisp background (not stretched raster text pixels)
+    overlay = MagnifierOverlay(None)
+    overlay.activate(QtCore.QPointF(300.0, 200.0))
+    overlay.step_zoom(6)
+    surface = QtGui.QImage(600, 400, QtGui.QImage.Format.Format_RGBA8888)
+    surface.fill(QtGui.QColor("#00FF00"))  # sentinel green in raster backdrop
+    painter = QtGui.QPainter(surface)
+    overlay.paint(painter, surface, fig, QtCore.QSize(600, 400), 1.0)
+    painter.end()
+    overlay.release()
+
+    # Center-left inside the lens away from line/dot must be white axes bg, NOT sentinel raster green
+    px = surface.pixelColor(280, 200)
+    assert (px.red(), px.green(), px.blue()) == (255, 255, 255)

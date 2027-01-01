@@ -54,11 +54,30 @@ SVG_PATHS = {
     "subplots": '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     "customize": '<line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/>',
     "save": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    "copy": '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
     "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
     "sidebar": '<rect x="3" y="3" width="18" height="18" rx="2.5"/><line x1="15" y1="3" x2="15" y2="21"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
     "crosshair": '<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>',
+    "construction": '<path d="M4 20L20 4v16H4z"/><path d="M10 20l6-6v6"/>',
+    "hline": '<line x1="3" y1="12" x2="21" y2="12" stroke-dasharray="3.5 2.5"/><circle cx="12" cy="12" r="1.5"/>',
+    "vline": '<line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="3.5 2.5"/><circle cx="12" cy="12" r="1.5"/>',
+    "axline": '<line x1="3" y1="21" x2="21" y2="3" stroke-dasharray="3.5 2.5"/><circle cx="8" cy="16" r="2"/><circle cx="16" cy="8" r="2"/>',
+    "polyline": '<polyline points="4 18 9 7 15 15 20 6"/><circle cx="4" cy="18" r="1.6"/><circle cx="9" cy="7" r="1.6"/><circle cx="15" cy="15" r="1.6"/><circle cx="20" cy="6" r="1.6"/>',
+    "point": '<circle cx="12" cy="12" r="2.6"/><line x1="12" y1="4" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="20"/><line x1="4" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="20" y2="12"/>',
+    "annotation": '<path d="M21 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"/>',
+    "callout": '<rect x="10" y="4" width="11" height="8" rx="1.8"/><path d="M10 11 4 19"/><polyline points="4 14 4 19 9 19"/>',
+    "text": '<polyline points="5 6 5 4 19 4 19 6"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="9" y1="20" x2="15" y2="20"/>',
+    "measure": '<rect x="2" y="8" width="20" height="8" rx="1.5"/><line x1="6" y1="8" x2="6" y2="12"/><line x1="10" y1="8" x2="10" y2="11"/><line x1="14" y1="8" x2="14" y2="12"/><line x1="18" y1="8" x2="18" y2="11"/>',
+    "measure_v": '<line x1="7" y1="4" x2="17" y2="4"/><line x1="7" y1="20" x2="17" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/><polyline points="9 7 12 4 15 7"/><polyline points="9 17 12 20 15 17"/>',
+    "measure_h": '<line x1="4" y1="7" x2="4" y2="17"/><line x1="20" y1="7" x2="20" y2="17"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="7 9 4 12 7 15"/><polyline points="17 9 20 12 17 15"/>',
+    "edit": '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    "select": '<path d="M5 3l14 9-6 1.5L9.5 20z"/>',
+    "move": '<polyline points="9 5 12 2 15 5"/><polyline points="9 19 12 22 15 19"/><polyline points="5 9 2 12 5 15"/><polyline points="19 9 22 12 19 15"/><line x1="12" y1="2" x2="12" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',
+    "trash": '<polyline points="3 6 5 6 21 6"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
+    "close": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
 }
 
 def make_svg_pixmap(name, color, size=16):
@@ -305,5 +324,33 @@ def build_stylesheet(theme_name):
         }}
         QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
             background: transparent;
+        }}
+        QMenu {{
+            background: {t["card_bg"]};
+            color: {t["text_primary"]};
+            border: 1px solid {t["border"]};
+            border-radius: 8px;
+            padding: 4px;
+        }}
+        QMenu::item {{
+            padding: 5px 22px 5px 8px;
+            border-radius: 5px;
+            margin: 1px 0;
+        }}
+        QMenu::item:selected {{
+            background: {t["hover_bg"]};
+            color: {t["text_primary"]};
+        }}
+        QMenu::item:checked {{
+            background: {t["accent_soft"]};
+            color: {t["accent"]};
+        }}
+        QMenu::icon {{
+            padding-left: 4px;
+        }}
+        QMenu::separator {{
+            height: 1px;
+            background: {t["border"]};
+            margin: 4px 6px;
         }}
     """

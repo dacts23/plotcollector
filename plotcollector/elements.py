@@ -5,6 +5,7 @@ import math
 import numpy as np
 import matplotlib.colors as mcolors
 from matplotlib.backends.qt_compat import QtCore, QtGui
+from matplotlib.text import Text
 
 from .spatial import ScaleTransform, plot_is_dark
 
@@ -17,6 +18,16 @@ MEASURE_DISPLAY_MODES = (
     ("delta", "Delta only"),
     ("pct", "% only"),
 )
+BOX_SHAPES = (
+    ("rounded", "Rounded"),
+    ("square", "Square"),
+    ("pill", "Pill"),
+)
+_BOXSTYLE_MAP = {
+    "square": "square,pad=0.3",
+    "rounded": "round,pad=0.3,rounding_size=0.2",
+    "pill": "round,pad=0.35,rounding_size=0.8",
+}
 DEFAULT_MARKUP_ZORDER = 10.0
 
 
@@ -68,7 +79,8 @@ def format_measurement_text(
         return f"{axis_sym} = {d_str}"
     if display_mode == "pct":
         return p_str
-    return f"{axis_sym} = {d_str}\n({p_str})" if pct is not None else f"{axis_sym} = {d_str}"
+    prefix = f"{axis_sym} = "
+    return f"{prefix}{d_str}\n{' ' * len(prefix)}{p_str}" if pct is not None else f"{prefix}{d_str}"
 
 
 def qt_to_data(ax, x_qt: float, y_qt: float, canvas_h: float, dpr: float) -> tuple[float, float] | None:
@@ -113,18 +125,36 @@ def default_markup_color(ax) -> str:
     return "#F59E0B" if plot_is_dark(ax.figure, (ax,)) else "#E11D48"
 
 
-def _label_bbox(ax, alpha: float, outline: bool = True):
+def build_label_bbox(ax, alpha: float, outline: bool = True, shape: str = "rounded", linewidth: float = 0.5):
     is_dark = plot_is_dark(ax.figure, (ax,))
     return {
-        "boxstyle": "round,pad=0.3",
+        "boxstyle": _BOXSTYLE_MAP.get(shape, _BOXSTYLE_MAP["rounded"]),
         "facecolor": "#0F172A" if is_dark else "#FFFFFF",
         "edgecolor": ("#475569" if is_dark else "#CBD5E1") if outline else "none",
         "alpha": min(0.92, alpha),
-        "linewidth": 0.8 if outline else 0.0,
+        "linewidth": float(linewidth) if outline else 0.0,
     }
 
 
-def _text_artist_hit(artist, x_qt: float, y_qt: float, canvas_h: float, dpr: float, pad: float = 6.0):
+def clip_segment_to_rect_edge(
+    target_pt: tuple[float, float], rect: QtCore.QRectF
+) -> tuple[float, float] | None:
+    """Intersect ray from rect.center() toward target_pt with rect's border (None if inside)."""
+    c = rect.center()
+    cx, cy = float(c.x()), float(c.y())
+    dx = float(target_pt[0]) - cx
+    dy = float(target_pt[1]) - cy
+    hw = float(rect.width()) * 0.5
+    hh = float(rect.height()) * 0.5
+    if abs(dx) <= hw and abs(dy) <= hh:
+        return None
+    tx = hw / abs(dx) if abs(dx) > 1e-12 else float("inf")
+    ty = hh / abs(dy) if abs(dy) > 1e-12 else float("inf")
+    t = min(tx, ty)
+    return (cx + t * dx, cy + t * dy)
+
+
+def _text_artist_qt_rect(artist, canvas_h: float, dpr: float) -> QtCore.QRectF | None:
     fig = artist.figure
     canvas = getattr(fig, "canvas", None)
     renderer = None
@@ -136,13 +166,28 @@ def _text_artist_hit(artist, x_qt: float, y_qt: float, canvas_h: float, dpr: flo
     if renderer is None:
         return None
     try:
-        bbox = artist.get_window_extent(renderer=renderer)
+        patch = artist.get_bbox_patch() if hasattr(artist, "get_bbox_patch") else None
+        if patch is not None:
+            bbox = patch.get_window_extent(renderer=renderer)
+        else:
+            bbox = Text.get_window_extent(artist, renderer=renderer)
     except Exception:
         return None
-    x0 = float(bbox.x0) / dpr - pad
-    x1 = float(bbox.x1) / dpr + pad
-    y0 = float(canvas_h) - float(bbox.y1) / dpr - pad
-    y1 = float(canvas_h) - float(bbox.y0) / dpr + pad
+    x0 = float(bbox.x0) / dpr
+    x1 = float(bbox.x1) / dpr
+    y0 = float(canvas_h) - float(bbox.y1) / dpr
+    y1 = float(canvas_h) - float(bbox.y0) / dpr
+    return QtCore.QRectF(x0, y0, x1 - x0, y1 - y0)
+
+
+def _text_artist_hit(artist, x_qt: float, y_qt: float, canvas_h: float, dpr: float, pad: float = 6.0):
+    rect = _text_artist_qt_rect(artist, canvas_h, dpr)
+    if rect is None:
+        return None
+    x0 = float(rect.left()) - pad
+    x1 = float(rect.right()) + pad
+    y0 = float(rect.top()) - pad
+    y1 = float(rect.bottom()) + pad
     if x0 <= x_qt <= x1 and y0 <= y_qt <= y1:
         return 0.0
     dx = max(x0 - x_qt, 0.0, x_qt - x1)
@@ -231,7 +276,7 @@ class MarkupElement:
         pass
 
     def reposition_modes(self) -> list[tuple[str, str]]:
-        return [("move", "Reposition")]
+        return [("move", "Move")]
 
     @staticmethod
     def _highlight_color(is_dark: bool) -> QtGui.QColor:
@@ -247,7 +292,7 @@ class HLineElement(MarkupElement):
         axes,
         y: float,
         color: str | None = None,
-        linewidth: float = 1.5,
+        linewidth: float = 0.75,
         linestyle: str = "--",
         alpha: float = 1.0,
         show_label: bool = False,
@@ -288,6 +333,7 @@ class HLineElement(MarkupElement):
                 alpha=self.alpha,
                 zorder=DEFAULT_MARKUP_ZORDER,
             )
+            line._pc_markup = True
             self.artists.append(line)
             if self.show_label:
                 txt = self.axes.text(
@@ -335,7 +381,7 @@ class VLineElement(MarkupElement):
         axes,
         x: float,
         color: str | None = None,
-        linewidth: float = 1.5,
+        linewidth: float = 0.75,
         linestyle: str = "--",
         alpha: float = 1.0,
         show_label: bool = False,
@@ -376,6 +422,7 @@ class VLineElement(MarkupElement):
                 alpha=self.alpha,
                 zorder=DEFAULT_MARKUP_ZORDER,
             )
+            line._pc_markup = True
             self.artists.append(line)
             if self.show_label:
                 txt = self.axes.text(
@@ -424,7 +471,7 @@ class AxLineElement(MarkupElement):
         p1: tuple[float, float],
         p2: tuple[float, float],
         color: str | None = None,
-        linewidth: float = 1.5,
+        linewidth: float = 0.75,
         linestyle: str = "--",
         alpha: float = 1.0,
     ):
@@ -459,6 +506,7 @@ class AxLineElement(MarkupElement):
                 alpha=self.alpha,
                 zorder=DEFAULT_MARKUP_ZORDER,
             )
+            line._pc_markup = True
             self.artists.append(line)
         self._request_draw()
 
@@ -505,7 +553,7 @@ class PolylineElement(MarkupElement):
         axes,
         points: list[tuple[float, float]],
         color: str | None = None,
-        linewidth: float = 1.8,
+        linewidth: float = 0.75,
         linestyle: str = "-",
         marker: str = "o",
         markersize: float = 4.5,
@@ -521,7 +569,7 @@ class PolylineElement(MarkupElement):
         self.closed = bool(closed)
 
     def reposition_modes(self) -> list[tuple[str, str]]:
-        return [("move_vertex", "Move Vertex"), ("redraw", "Redraw Polyline")]
+        return [("move_vertex", "Move Vertex"), ("redraw", "Redraw")]
 
     def snapshot(self) -> dict:
         return {
@@ -559,6 +607,7 @@ class PolylineElement(MarkupElement):
                 alpha=self.alpha,
                 zorder=DEFAULT_MARKUP_ZORDER,
             )
+            line._pc_markup = True
             self.artists.append(line)
         self._request_draw()
 
@@ -660,6 +709,7 @@ class PointElement(MarkupElement):
                 alpha=self.alpha,
                 zorder=DEFAULT_MARKUP_ZORDER,
             )
+            pt._pc_markup = True
             self.artists.append(pt)
             if self.show_coords:
                 label = f"({self.x:.{self.decimals}f}, {self.y:.{self.decimals}f})"
@@ -671,7 +721,7 @@ class PointElement(MarkupElement):
                     color=self.color,
                     fontsize=8.5,
                     alpha=self.alpha,
-                    bbox=_label_bbox(self.axes, self.alpha),
+                    bbox=build_label_bbox(self.axes, self.alpha),
                     zorder=DEFAULT_MARKUP_ZORDER + 0.1,
                 )
                 self.artists.append(ann)
@@ -710,7 +760,10 @@ class CalloutElement(MarkupElement):
         color: str | None = None,
         box_visible: bool = True,
         box_outline: bool = True,
+        box_shape: str = "rounded",
+        box_linewidth: float = 0.5,
         arrowstyle: str = "->",
+        linewidth: float = 0.75,
         alpha: float = 1.0,
     ):
         super().__init__(axes, color=color, alpha=alpha)
@@ -721,7 +774,10 @@ class CalloutElement(MarkupElement):
         self.fontsize = float(fontsize)
         self.box_visible = bool(box_visible)
         self.box_outline = bool(box_outline)
+        self.box_shape = box_shape if box_shape in _BOXSTYLE_MAP else "rounded"
+        self.box_linewidth = float(box_linewidth)
         self.arrowstyle = arrowstyle
+        self.linewidth = float(linewidth)
 
     def reposition_modes(self) -> list[tuple[str, str]]:
         return [("move_label", "Move Label"), ("move_anchor", "Move Anchor")]
@@ -750,13 +806,20 @@ class CalloutElement(MarkupElement):
             "color": self.color,
             "box_visible": self.box_visible,
             "box_outline": self.box_outline,
+            "box_shape": self.box_shape,
+            "box_linewidth": self.box_linewidth,
             "arrowstyle": self.arrowstyle,
+            "linewidth": self.linewidth,
             "alpha": self.alpha,
         }
 
     def apply(self):
         self._clear_artists()
-        bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline) if self.box_visible else None
+        bbox = (
+            build_label_bbox(self.axes, self.alpha, outline=self.box_outline, shape=self.box_shape, linewidth=self.box_linewidth)
+            if self.box_visible
+            else None
+        )
         arrowprops = (
             None
             if self.arrowstyle == "None"
@@ -764,7 +827,7 @@ class CalloutElement(MarkupElement):
                 "arrowstyle": self.arrowstyle,
                 "color": self.color,
                 "alpha": self.alpha,
-                "linewidth": 1.4,
+                "linewidth": self.linewidth,
             }
         )
         ann = self.axes.annotate(
@@ -782,6 +845,17 @@ class CalloutElement(MarkupElement):
         )
         self.artists.append(ann)
         self._request_draw()
+
+    def _arrow_screen_segment(self, canvas_h: float, dpr: float):
+        p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
+        if p_a is None:
+            return None
+        rect = _text_artist_qt_rect(self.artists[0], canvas_h, dpr) if self.artists else None
+        if rect is not None:
+            tail = clip_segment_to_rect_edge(p_a, rect)
+            return (p_a, tail) if tail is not None else None
+        p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
+        return (p_a, p_t) if p_t is not None else None
 
     def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
         st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
@@ -803,37 +877,44 @@ class CalloutElement(MarkupElement):
             d = math.hypot(dx, dy)
             return d if d <= radius_px else None
         best = td if (td is not None and td <= radius_px) else None
-        p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
-        p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
-        if p_a is not None and p_t is not None:
-            sd = _point_to_segment_dist(x_qt, y_qt, p_a[0], p_a[1], p_t[0], p_t[1])
+        seg = self._arrow_screen_segment(canvas_h, dpr)
+        if seg is not None:
+            p_a, p_end = seg
+            sd = _point_to_segment_dist(x_qt, y_qt, p_a[0], p_a[1], p_end[0], p_end[1])
             if sd <= radius_px and (best is None or sd < best):
                 best = sd
-        elif p_a is not None:
-            ad = math.hypot(x_qt - p_a[0], y_qt - p_a[1])
-            if ad <= radius_px and (best is None or ad < best):
-                best = ad
+        else:
+            p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
+            if p_a is not None:
+                ad = math.hypot(x_qt - p_a[0], y_qt - p_a[1])
+                if ad <= radius_px and (best is None or ad < best):
+                    best = ad
         return best
 
     def paint_highlight(self, painter, canvas_h, dpr, is_dark):
-        p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
         color = self._highlight_color(is_dark)
+        rect = _text_artist_qt_rect(self.artists[0], canvas_h, dpr) if self.artists else None
         painter.save()
-        if self.arrowstyle == "None":
-            if p_t is not None:
-                n_lines = max(1, self.formatted_text().count("\n") + 1)
-                h = 18.0 * n_lines + 6.0
-                painter.setPen(QtGui.QPen(color, 2.0, QtCore.Qt.PenStyle.DashLine))
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawRect(QtCore.QRectF(p_t[0] - 4.0, p_t[1] - h + 4.0, 52.0, h))
-        else:
-            p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
+        if self.arrowstyle != "None":
+            seg = self._arrow_screen_segment(canvas_h, dpr)
             painter.setPen(QtGui.QPen(color, 2.5))
-            if p_a is not None and p_t is not None:
-                painter.drawLine(QtCore.QLineF(p_a[0], p_a[1], p_t[0], p_t[1]))
+            if seg is not None:
+                p_a, p_end = seg
+                painter.drawLine(QtCore.QLineF(p_a[0], p_a[1], p_end[0], p_end[1]))
+            p_a = data_to_qt(self.axes, self.anchor[0], self.anchor[1], canvas_h, dpr)
             if p_a is not None:
                 painter.setBrush(color)
                 painter.drawEllipse(QtCore.QPointF(p_a[0], p_a[1]), 4.5, 4.5)
+        painter.setPen(QtGui.QPen(color, 2.0, QtCore.Qt.PenStyle.DashLine))
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        if rect is not None:
+            painter.drawRect(rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+        else:
+            p_t = data_to_qt(self.axes, self.text_pos[0], self.text_pos[1], canvas_h, dpr)
+            if p_t is not None:
+                n_lines = max(1, self.formatted_text().count("\n") + 1)
+                h = 18.0 * n_lines + 6.0
+                painter.drawRect(QtCore.QRectF(p_t[0] - 4.0, p_t[1] - h + 4.0, 52.0, h))
         painter.restore()
 
 
@@ -850,6 +931,8 @@ class TextElement(MarkupElement):
         color: str | None = None,
         box_visible: bool = True,
         box_outline: bool = True,
+        box_shape: str = "rounded",
+        box_linewidth: float = 0.5,
         alpha: float = 1.0,
     ):
         super().__init__(axes, color=color, alpha=alpha)
@@ -858,6 +941,8 @@ class TextElement(MarkupElement):
         self.fontsize = float(fontsize)
         self.box_visible = bool(box_visible)
         self.box_outline = bool(box_outline)
+        self.box_shape = box_shape if box_shape in _BOXSTYLE_MAP else "rounded"
+        self.box_linewidth = float(box_linewidth)
 
     def snapshot(self) -> dict:
         return {
@@ -867,12 +952,18 @@ class TextElement(MarkupElement):
             "color": self.color,
             "box_visible": self.box_visible,
             "box_outline": self.box_outline,
+            "box_shape": self.box_shape,
+            "box_linewidth": self.box_linewidth,
             "alpha": self.alpha,
         }
 
     def apply(self):
         self._clear_artists()
-        bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline) if self.box_visible else None
+        bbox = (
+            build_label_bbox(self.axes, self.alpha, outline=self.box_outline, shape=self.box_shape, linewidth=self.box_linewidth)
+            if self.box_visible
+            else None
+        )
         txt = self.axes.text(
             self.pos[0],
             self.pos[1],
@@ -921,13 +1012,15 @@ class MeasurementElement(MarkupElement):
         study: tuple[float, float],
         bar_pos: float,
         color: str | None = None,
-        linewidth: float = 1.5,
-        fontsize: float = 9.0,
+        linewidth: float = 0.75,
+        fontsize: float = 7.5,
         decimals: int = 3,
         pct_decimals: int = 2,
         display_mode: str = "both",
-        box_visible: bool = True,
+        box_visible: bool = False,
         box_outline: bool = True,
+        box_shape: str = "rounded",
+        box_linewidth: float = 0.5,
         label_text: str = "",
         alpha: float = 1.0,
     ):
@@ -947,6 +1040,8 @@ class MeasurementElement(MarkupElement):
         self.display_mode = display_mode if display_mode in ("both", "delta", "pct") else "both"
         self.box_visible = bool(box_visible)
         self.box_outline = bool(box_outline)
+        self.box_shape = box_shape if box_shape in _BOXSTYLE_MAP else "rounded"
+        self.box_linewidth = float(box_linewidth)
         self.label_text = str(label_text)
 
     def ref_value(self) -> float:
@@ -977,8 +1072,8 @@ class MeasurementElement(MarkupElement):
 
     def reposition_modes(self) -> list[tuple[str, str]]:
         return [
-            ("move_bar", "Move Dimension Bar"),
-            ("move_ref", "Move Reference"),
+            ("move_bar", "Move Bar"),
+            ("move_ref", "Move Ref"),
             ("move_study", "Move Study"),
         ]
 
@@ -996,6 +1091,8 @@ class MeasurementElement(MarkupElement):
             "display_mode": self.display_mode,
             "box_visible": self.box_visible,
             "box_outline": self.box_outline,
+            "box_shape": self.box_shape,
+            "box_linewidth": self.box_linewidth,
             "label_text": self.label_text,
             "alpha": self.alpha,
         }
@@ -1022,7 +1119,7 @@ class MeasurementElement(MarkupElement):
         bar, w1, w2, label_pos = self._bar_and_witness_segments_data()
         vertical = self.orientation == "vertical"
         with self._preserve_axes_limits():
-            w_lw = max(0.8, self.linewidth * 0.65)
+            w_lw = max(0.5, self.linewidth * 0.65)
             w_alpha = self.alpha * 0.75
             for seg in (w1, w2):
                 (wl,) = self.axes.plot(
@@ -1073,15 +1170,14 @@ class MeasurementElement(MarkupElement):
                     arrow.arrow_patch.set_clip_on(True)
                 self.artists.append(arrow)
 
-            if self.box_visible:
-                offset = (0, 0)
-                ha, va = "center", "center"
-                bbox = _label_bbox(self.axes, self.alpha, outline=self.box_outline)
-            else:
-                offset = (6, 0) if vertical else (0, 6)
-                ha = "left" if vertical else "center"
-                va = "center" if vertical else "bottom"
-                bbox = None
+            offset = (8, 0) if vertical else (0, 8)
+            ha = "left" if vertical else "center"
+            va = "center" if vertical else "bottom"
+            bbox = (
+                build_label_bbox(self.axes, self.alpha, outline=self.box_outline, shape=self.box_shape, linewidth=self.box_linewidth)
+                if self.box_visible
+                else None
+            )
             lbl = self.axes.annotate(
                 self.formatted_text(),
                 xy=label_pos,
@@ -1090,7 +1186,8 @@ class MeasurementElement(MarkupElement):
                 textcoords="offset points",
                 ha=ha,
                 va=va,
-                multialignment="center",
+                multialignment="left",
+                fontfamily="monospace",
                 color=self.color,
                 fontsize=self.fontsize,
                 alpha=self.alpha,

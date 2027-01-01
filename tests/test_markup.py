@@ -302,12 +302,33 @@ def test_context_menu_pan_zoom_suppression_and_delete_key(qapp):
     q_hl = _qt_pt(ax, 3.0, 5.0, canvas)
 
     menu = ctrl.build_context_menu(q_hl, parent=canvas)
-    texts = [a.text() for a in menu.actions() if a.text()]
-    assert any("Edit Horizontal Line" in t for t in texts)
-    assert any("Reposition" in t for t in texts)
-    assert any("Delete Horizontal Line" in t for t in texts)
+    actions = [a for a in menu.actions() if not a.isSeparator() and a.text()]
+    texts = [a.text() for a in actions]
+    assert "Edit\u2026" in texts
+    assert "Move" in texts
+    assert "Delete" in texts
     assert "Construction" in texts
     assert "Annotation" in texts
+    assert "Snap" not in texts
+    assert all(not a.icon().isNull() for a in actions)
+
+    def _mean_icon_rgb(m):
+        act = next(a for a in m.actions() if a.text() == "Construction")
+        img = act.icon().pixmap(16, 16).toImage()
+        vals = []
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 16:
+                    vals.append((c.red() + c.green() + c.blue()) / 3.0)
+        assert vals
+        return sum(vals) / len(vals)
+
+    assert _mean_icon_rgb(menu) < 150
+    viewer._apply_theme("dark")
+    dark_menu = ctrl.build_context_menu(q_hl, parent=canvas)
+    assert _mean_icon_rgb(dark_menu) > 160
+    viewer._apply_theme("light")
 
     # Context menu must be ignored while Matplotlib Pan or Zoom is active
     viewer._btn_pan.click()
@@ -320,9 +341,19 @@ def test_context_menu_pan_zoom_suppression_and_delete_key(qapp):
     canvas.contextMenuEvent(ev)
     assert ev.isAccepted() is False
 
-    # Turn off Pan, enter Edit mode, hover hline, press Delete
-    viewer._btn_pan.click()
+    # Escape exits Pan and Zoom so right-click context menu works again
+    _send_key(canvas, QtCore.Qt.Key.Key_Escape)
     qapp.processEvents()
+    assert viewer._btn_pan.isChecked() is False
+
+    viewer._btn_zoom.click()
+    qapp.processEvents()
+    assert viewer._btn_zoom.isChecked() is True
+    _send_key(canvas, QtCore.Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert viewer._btn_zoom.isChecked() is False
+
+    # Enter Edit mode, hover hline, press Delete
     ctrl.start_tool("edit")
     ctrl.on_mouse_move(q_hl)
     assert ctrl._hovered_element is hl
@@ -645,6 +676,163 @@ def test_switch_reposition_restores_first_and_dimming_fades_bbox_patch(qapp):
     dpr = float(canvas.device_pixel_ratio)
     lbl_qt = _qt_pt(ax, 6.0, 7.0, canvas)
     assert co.hit_test(lbl_qt.x() + 40.0, lbl_qt.y(), h, dpr) is None
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_callout_arrow_segment_matches_matplotlib_and_ghost_clips_to_box(qapp):
+    from plotcollector.elements import clip_segment_to_rect_edge
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    h = float(canvas.height())
+    dpr = float(canvas.device_pixel_ratio)
+
+    co = CalloutElement(ax, (3.0, 7.0), (5.0, 5.0), text="(3.000, 7.000)")
+    co.apply()
+    canvas.draw()
+    qapp.processEvents()
+
+    seg = co._arrow_screen_segment(h, dpr)
+    assert seg is not None
+    p_a, p_end = seg
+
+    # Matplotlib's arrow starts on the same relpos=(0.5, 0.5) ray from text center to anchor
+    ann = co.artists[0]
+    v0 = ann.arrow_patch.get_path().vertices[0]
+    v0_qt = (float(v0[0]) / dpr, h - float(v0[1]) / dpr)
+    dx, dy = p_end[0] - p_a[0], p_end[1] - p_a[1]
+    length = (dx * dx + dy * dy) ** 0.5
+    perp_dist = abs((v0_qt[0] - p_a[0]) * dy - (v0_qt[1] - p_a[1]) * dx) / length
+    assert perp_dist < 2.0, f"Callout arrow tail off ray by {perp_dist:.2f} px"
+
+    # Ghost layout clipping lands on box border and returns None when anchor is inside
+    box = QtCore.QRectF(200.0, 100.0, 80.0, 24.0)
+    assert clip_segment_to_rect_edge((240.0, 112.0), box) is None
+    edge = clip_segment_to_rect_edge((100.0, 20.0), box)
+    assert edge is not None
+    on_border = (
+        abs(edge[0] - box.left()) < 1e-6
+        or abs(edge[0] - box.right()) < 1e-6
+        or abs(edge[1] - box.top()) < 1e-6
+        or abs(edge[1] - box.bottom()) < 1e-6
+    )
+    assert on_border
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_mpl_label_sprite_cache_matches_committed_bbox_and_handles_invalid_mathtext(qapp):
+    from plotcollector.elements import _text_artist_qt_rect
+    from plotcollector.tools import _MplLabelSpriteCache
+
+    for dpi in (100, 150):
+        fig, ax = plt.subplots(figsize=(6, 4), dpi=dpi)
+        ax.set_xlim(0.0, 10.0)
+        ax.set_ylim(0.0, 10.0)
+        canvas_h = float(fig.bbox.height)
+        co = CalloutElement(ax, (3.0, 7.0), (5.0, 5.0), text="(7.069, 0.707)\nline 2", fontsize=9.5)
+        co.apply()
+        fig.canvas.draw()
+
+        committed = _text_artist_qt_rect(co.artists[0], canvas_h, 1.0)
+        tx, ty = data_to_qt(ax, 5.0, 5.0, canvas_h, 1.0)
+        cache = _MplLabelSpriteCache()
+        sp1 = cache.get(
+            ax, fig, 1.0, co.formatted_text(), co.fontsize, co.color, co.alpha, False,
+            box_visible=True, box_outline=True, ha="left", va="baseline",
+        )
+        assert sp1 is not None
+        ghost_rect = sp1.box_rect_rel_qt.translated(tx, ty)
+        assert abs(ghost_rect.width() - committed.width()) < 1.0
+        assert abs(ghost_rect.height() - committed.height()) < 1.0
+        assert abs(ghost_rect.left() - committed.left()) < 1.0
+        assert abs(ghost_rect.top() - committed.top()) < 1.0
+        assert abs(ghost_rect.right() - committed.right()) < 1.0
+        assert abs(ghost_rect.bottom() - committed.bottom()) < 1.0
+
+        # Cache hit returns exact same sprite object
+        sp2 = cache.get(
+            ax, fig, 1.0, co.formatted_text(), co.fontsize, co.color, co.alpha, False,
+            box_visible=True, box_outline=True, ha="left", va="baseline",
+        )
+        assert sp2 is sp1
+
+        # Half-typed invalid mathtext must not crash
+        sp_bad = cache.get(
+            ax, fig, 1.0, "broken $\\alpha", 9.5, "#000000", 1.0, False,
+            box_visible=True, box_outline=True, ha="left", va="baseline",
+        )
+        assert sp_bad is not None
+
+        # Thick box outline (5.0 pt) must not clip or stain the reused RendererAgg buffer
+        sp_thick = cache.get(
+            ax, fig, 1.0, "Hi", 10.0, "#000000", 1.0, False,
+            box_visible=True, box_outline=True, box_shape="square", box_linewidth=5.0, ha="center", va="center",
+        )
+        assert sp_thick is not None
+        img = sp_thick.image
+        assert all(img.pixelColor(x, 0).alpha() == 0 and img.pixelColor(x, img.height() - 1).alpha() == 0 for x in range(img.width()))
+        assert all(img.pixelColor(0, y).alpha() == 0 and img.pixelColor(img.width() - 1, y).alpha() == 0 for y in range(img.height()))
+        # Subsequent smaller render should leave the outer area of the scratch buffer completely clear
+        import numpy as np
+        cache.get(ax, fig, 1.0, "A", 8.0, "#000000", 1.0, False, box_visible=False, ha="center", va="center")
+        buf = np.asarray(cache._renderer.buffer_rgba())
+        dr0, dr1, dc0, dc1 = cache._dirty_slice
+        outer = buf[:, :, 3].copy()
+        outer[dr0:dr1, dc0:dc1] = 0
+        assert not outer.any()
+        cache.clear()
+        plt.close(fig)
+
+
+def test_toolbar_copy_to_clipboard_and_clear_all_confirmation(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    hl = HLineElement(ax, 5.0)
+    tx = TextElement(ax, (2.0, 8.0), text="Keep me")
+    hl.apply()
+    tx.apply()
+    ctrl.store.add(hl)
+    ctrl.store.add(tx)
+    canvas.draw()
+    qapp.processEvents()
+
+    # Copy during reposition must cancel reposition so clipboard never gets dimmed markup
+    ctrl.start_reposition(hl, "move")
+    assert ctrl.mode == "reposition"
+    viewer._btn_copy.click()
+    qapp.processEvents()
+    assert ctrl.mode is None
+    assert hl.artists[0].get_alpha() == pytest.approx(1.0)
+    clip_img = QtWidgets.QApplication.clipboard().image()
+    assert not clip_img.isNull()
+    assert clip_img.width() == int(round(canvas.figure.bbox.width))
+    assert clip_img.height() == int(round(canvas.figure.bbox.height))
+
+    # Trashcan with No keeps all elements
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        staticmethod(lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.No),
+    )
+    viewer._btn_clear_markup.click()
+    qapp.processEvents()
+    assert len(ctrl.store.elements) == 2
+    assert hl.artists and tx.artists
+
+    # Trashcan with Yes clears all elements and removes their artists
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        staticmethod(lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.Yes),
+    )
+    viewer._btn_clear_markup.click()
+    qapp.processEvents()
+    assert ctrl.store.elements == []
+    assert hl.artists == [] and tx.artists == []
 
     viewer.close()
     qapp.processEvents()

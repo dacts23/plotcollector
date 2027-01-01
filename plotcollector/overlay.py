@@ -1,3 +1,7 @@
+from dataclasses import replace
+import math
+
+import numpy as np
 from matplotlib.backends.qt_compat import QtCore, QtGui
 
 from .snap import SnapResult, cycle_snap_mode, find_snap
@@ -115,6 +119,9 @@ class ToolOverlay(QtCore.QObject):
         self.in_axes: bool = False
         self.hud_rect: QtCore.QRectF = QtCore.QRectF()
         self.extra_canvas_painters: list = []
+        self.axis_lock: tuple[object, str, float] | None = None
+        self.constrained_pos: QtCore.QPointF | None = None
+        self._last_zoom: float = 1.0
 
         magnifier = getattr(canvas, "magnifier", None)
         if magnifier is not None:
@@ -142,6 +149,8 @@ class ToolOverlay(QtCore.QObject):
         self.snap_result = None
         self.in_axes = False
         self.hud_rect = QtCore.QRectF()
+        self.axis_lock = None
+        self.constrained_pos = None
         if was_active:
             self.stateChanged.emit()
             if self._canvas is not None:
@@ -152,6 +161,7 @@ class ToolOverlay(QtCore.QObject):
             return
         self.snap_mode = mode
         if self.active:
+            self.snap_result = None
             self.refresh_snap()
             self.stateChanged.emit()
             if self._canvas is not None:
@@ -169,6 +179,97 @@ class ToolOverlay(QtCore.QObject):
         if self._canvas is not None:
             self._canvas.update()
 
+    def _apply_axis_lock(self, cx: float, cy: float, canvas_h: float, dpr: float) -> tuple[float, float]:
+        if self.axis_lock is None:
+            return cx, cy
+        lock_ax, lock_axis, lock_val = self.axis_lock
+        st = ScaleTransform.from_axes(lock_ax, canvas_h, dpr)
+        if st is None:
+            return cx, cy
+        try:
+            if lock_axis == "x":
+                sx = lock_val if lock_ax.get_xscale() == "linear" else float(lock_ax.transScale.transform([[lock_val, 1.0]])[0, 0])
+                if math.isfinite(sx):
+                    cx = float(st.sx * sx + st.bx)
+            else:
+                sy = lock_val if lock_ax.get_yscale() == "linear" else float(lock_ax.transScale.transform([[1.0, lock_val]])[0, 1])
+                if math.isfinite(sy):
+                    cy = float(st.sy * sy + st.by)
+        except Exception:
+            pass
+        return cx, cy
+
+    @staticmethod
+    def _intersect_line_with_axis_lock(line, lock_ax, lock_axis: str, lock_val: float, eff_cx: float, eff_cy: float, canvas_h: float, dpr: float, spatial_cache):
+        st = ScaleTransform.from_axes(lock_ax, canvas_h, dpr)
+        if st is None:
+            return None
+        try:
+            if lock_axis == "x":
+                lock_s = lock_val if lock_ax.get_xscale() == "linear" else float(lock_ax.transScale.transform([[lock_val, 1.0]])[0, 0])
+            else:
+                lock_s = lock_val if lock_ax.get_yscale() == "linear" else float(lock_ax.transScale.transform([[1.0, lock_val]])[0, 1])
+        except Exception:
+            return None
+        if not math.isfinite(lock_s):
+            return None
+
+        idx, pending = spatial_cache.get_line_index(lock_ax, line)
+        if not pending and idx is not None and len(idx.x) >= 2:
+            s_arr = idx.x if lock_axis == "x" else idx.y
+            o_arr = idx.y if lock_axis == "x" else idx.x
+            s0, s1 = s_arr[:-1], s_arr[1:]
+            o0, o1 = o_arr[:-1], o_arr[1:]
+            valid = idx.valid_seg & ((s0 - lock_s) * (s1 - lock_s) <= 0.0) & (np.abs(s1 - s0) > 1e-15)
+            hit_i = np.flatnonzero(valid)
+            if len(hit_i) == 0:
+                return None
+            t = (lock_s - s0[hit_i]) / (s1[hit_i] - s0[hit_i])
+            other_s = o0[hit_i] + t * (o1[hit_i] - o0[hit_i])
+            other_qt = (st.sy * other_s + st.by) if lock_axis == "x" else (st.sx * other_s + st.bx)
+            target_qt = eff_cy if lock_axis == "x" else eff_cx
+            best_k = int(np.argmin(np.abs(other_qt - target_qt)))
+            best_other_s = float(other_s[best_k])
+            best_other_qt = float(other_qt[best_k])
+        else:
+            # Dynamic line (e.g. axline / axhline / axvline)
+            try:
+                disp = line.get_transform().transform(np.asarray(line.get_xydata(), dtype=np.float64))
+            except Exception:
+                return None
+            if disp.ndim != 2 or disp.shape[0] < 2 or not np.all(np.isfinite(disp[:2])):
+                return None
+            qx = disp[:, 0] / dpr
+            qy = canvas_h - disp[:, 1] / dpr
+            c_arr = qx if lock_axis == "x" else qy
+            o_qt_arr = qy if lock_axis == "x" else qx
+            lock_qt = eff_cx if lock_axis == "x" else eff_cy
+            dc = c_arr[1] - c_arr[0]
+            if abs(dc) <= 1e-12:
+                return None
+            t_d = (lock_qt - c_arr[0]) / dc
+            best_other_qt = float(o_qt_arr[0] + t_d * (o_qt_arr[1] - o_qt_arr[0]))
+            best_other_s = (
+                (best_other_qt - st.by) / st.sy
+                if lock_axis == "x"
+                else (best_other_qt - st.bx) / st.sx
+            )
+
+        if abs(best_other_qt - (eff_cy if lock_axis == "x" else eff_cx)) > 48.0:
+            return None
+        try:
+            if lock_axis == "x":
+                other_data = best_other_s if lock_ax.get_yscale() == "linear" else float(lock_ax.transScale.inverted().transform([[1.0, best_other_s]])[0, 1])
+                if math.isfinite(other_data):
+                    return eff_cx, best_other_qt, lock_val, other_data
+            else:
+                other_data = best_other_s if lock_ax.get_xscale() == "linear" else float(lock_ax.transScale.inverted().transform([[best_other_s, 1.0]])[0, 0])
+                if math.isfinite(other_data):
+                    return best_other_qt, eff_cy, other_data, lock_val
+        except Exception:
+            return None
+        return None
+
     def refresh_snap(self):
         if (
             not self.active
@@ -177,13 +278,17 @@ class ToolOverlay(QtCore.QObject):
             or self._canvas.figure is None
         ):
             self.snap_result = None
+            self.constrained_pos = None
             self.in_axes = False
             return
         dpr = float(self._canvas.device_pixel_ratio)
         size = self._canvas.size()
+        canvas_h = float(size.height())
         cx = float(self.cursor_pos.x())
         cy = float(self.cursor_pos.y())
-        axes_list = axes_at_point(self._canvas.figure, cx, cy, float(size.height()), dpr)
+        eff_cx, eff_cy = self._apply_axis_lock(cx, cy, canvas_h, dpr)
+        self.constrained_pos = QtCore.QPointF(eff_cx, eff_cy)
+        axes_list = axes_at_point(self._canvas.figure, eff_cx, eff_cy, canvas_h, dpr)
         self.in_axes = bool(axes_list)
         if not self.show_crosshair:
             self.snap_result = None
@@ -193,16 +298,41 @@ class ToolOverlay(QtCore.QObject):
             self.snap_result = None
             return
         zoom = magnifier.zoom if magnifier.active else 1.0
-        self.snap_result = find_snap(
+        prev = self.snap_result if zoom == self._last_zoom else None
+        self._last_zoom = zoom
+        res = find_snap(
             self._canvas.figure,
-            cx,
-            cy,
+            eff_cx,
+            eff_cy,
             size,
             dpr,
             magnifier._spatial,
             mode=self.snap_mode,
             zoom=zoom,
+            prev_snap=prev,
         )
+        if self.axis_lock is not None and res is not None and res.axes is self.axis_lock[0]:
+            lock_ax, lock_axis, lock_val = self.axis_lock
+            if res.kind == "line":
+                exact = self._intersect_line_with_axis_lock(
+                    res.artist, lock_ax, lock_axis, lock_val, eff_cx, eff_cy, canvas_h, dpr, magnifier._spatial
+                )
+                if exact is not None:
+                    res = replace(
+                        res,
+                        x_qt=exact[0],
+                        y_qt=exact[1],
+                        x_data=exact[2],
+                        y_data=exact[3],
+                        distance_px=math.hypot(exact[0] - eff_cx, exact[1] - eff_cy),
+                    )
+                else:
+                    res = None
+            elif lock_axis == "x":
+                res = replace(res, x_qt=eff_cx, x_data=lock_val, distance_px=math.hypot(0.0, res.y_qt - eff_cy))
+            else:
+                res = replace(res, y_qt=eff_cy, y_data=lock_val, distance_px=math.hypot(res.x_qt - eff_cx, 0.0))
+        self.snap_result = res
 
     def release(self):
         magnifier = getattr(self._canvas, "magnifier", None)
@@ -211,6 +341,8 @@ class ToolOverlay(QtCore.QObject):
         self.extra_canvas_painters.clear()
         self.active = False
         self.snap_result = None
+        self.axis_lock = None
+        self.constrained_pos = None
         self.in_axes = False
         self._canvas = None
 
@@ -421,9 +553,10 @@ class ToolOverlay(QtCore.QObject):
         is_dark = plot_is_dark(figure, axes_list)
 
         # 1. Full-axes crosshair & snap glyph
-        if self.show_crosshair and self.cursor_pos is not None:
-            tx = snap.x_qt if snap is not None else float(self.cursor_pos.x())
-            ty = snap.y_qt if snap is not None else float(self.cursor_pos.y())
+        base_pos = self.constrained_pos or self.cursor_pos
+        if self.show_crosshair and base_pos is not None:
+            tx = snap.x_qt if snap is not None else float(base_pos.x())
+            ty = snap.y_qt if snap is not None else float(base_pos.y())
             ax_for_cross = target_ax if target_ax is not None else (axes_list[-1] if axes_list else None)
             if ax_for_cross is not None:
                 st = ScaleTransform.from_axes(ax_for_cross, canvas_h, dpr)
@@ -451,6 +584,24 @@ class ToolOverlay(QtCore.QObject):
                     )
                     painter.restore()
             if snap is not None:
+                if snap.kind == "intersection" and snap.distance_px > 4.0:
+                    tether_color = (
+                        QtGui.QColor(245, 158, 11, 140)
+                        if is_dark
+                        else QtGui.QColor(255, 107, 0, 140)
+                    )
+                    painter.save()
+                    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                    painter.setPen(QtGui.QPen(tether_color, 1.0, QtCore.Qt.PenStyle.DashLine))
+                    painter.drawLine(
+                        QtCore.QLineF(
+                            float(self.cursor_pos.x()),
+                            float(self.cursor_pos.y()),
+                            tx,
+                            ty,
+                        )
+                    )
+                    painter.restore()
                 _draw_snap_glyph(painter, tx, ty, snap.kind, is_dark)
 
         # 2. Extra canvas painters (Phase 3/4 live rubber-band geometry)

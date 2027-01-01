@@ -630,8 +630,6 @@ def has_non_vector_artists(ax) -> bool:
         return True
     if any(patch.get_visible() for patch in getattr(ax, "patches", ())):
         return True
-    if any(text.get_visible() for text in getattr(ax, "texts", ())):
-        return True
     for col in getattr(ax, "collections", ()):
         if not col.get_visible():
             continue

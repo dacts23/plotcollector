@@ -63,7 +63,7 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
 
-    # Positive delta: ref=(2, 4), study=(6, 5), bar_x=8 -> Δy = +1.000\n(+25.00%)
+    # Positive delta: ref=(2, 4), study=(6, 5), bar_x=8 -> Δy = +1.000\n+25.00%
     ctrl.start_tool("measure_v")
     ctrl.on_left_click(_qt_pt(ax, 2.0, 4.0, canvas))
     assert ctrl.mode == "measure_v"
@@ -76,14 +76,26 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     assert m.orientation == "vertical"
     assert m.delta() == pytest.approx(1.0, abs=1e-5)
     assert m.pct_delta() == pytest.approx(25.0, abs=1e-3)
-    assert m.formatted_text() == "\u0394y = +1.000\n(+25.00%)"
-    assert m.artists[-1].get_text() == "\u0394y = +1.000\n(+25.00%)"
+    assert m.box_visible is False
+    lbl = m.artists[-1]
+    assert lbl.get_bbox_patch() is None
+    assert lbl.get_ha() == "left"
+    assert lbl.get_va() == "center"
+    assert lbl._multialignment == "left"
+    assert lbl.get_fontsize() == pytest.approx(7.5)
+    assert lbl.get_fontfamily() == ["monospace"]
+    assert m.formatted_text() == "\u0394y = +1.000\n     +25.00%"
+    assert lbl.get_text() == "\u0394y = +1.000\n     +25.00%"
+    line1, line2 = m.formatted_text().splitlines()
+    assert line1.index("+") == line2.index("+")
 
-    # Negative delta: ref=(2, 8), study=(6, 6), bar_x=8 -> Δy = -2.000\n(-25.00%)
+    # Negative delta: ref=(2, 8), study=(6, 6), bar_x=8 -> Δy = -2.000\n     -25.00%
     m_neg = MeasurementElement(ax, "vertical", (2.0, 8.0), (6.0, 6.0), 8.0)
     assert m_neg.delta() == pytest.approx(-2.0)
     assert m_neg.pct_delta() == pytest.approx(-25.0)
-    assert m_neg.formatted_text() == "\u0394y = -2.000\n(-25.00%)"
+    assert m_neg.formatted_text() == "\u0394y = -2.000\n     -25.00%"
+    n1, n2 = m_neg.formatted_text().splitlines()
+    assert n1.index("-") == n2.index("-")
 
     # Zero reference: no division by zero
     m_zero = MeasurementElement(ax, "vertical", (2.0, 0.0), (6.0, 5.0), 8.0)
@@ -95,7 +107,7 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     # Identical ref == study (zero-length bar) must not crash apply()
     m_same = MeasurementElement(ax, "vertical", (2.0, 5.0), (6.0, 5.0), 8.0)
     m_same.apply()
-    assert m_same.formatted_text() == "\u0394y = +0.000\n(+0.00%)"
+    assert m_same.formatted_text() == "\u0394y = +0.000\n     +0.00%"
 
     viewer.close()
     qapp.processEvents()
@@ -105,7 +117,7 @@ def test_three_click_horizontal_measurement(qapp):
     viewer, canvas, ax = _make_viewer(qapp)
     ctrl = canvas.tool_controller
 
-    # Click 1: ref=(4, 2), Click 2: study=(6, 8), Click 3: bar_y=9 -> Δx = +2.000\n(+50.00%)
+    # Click 1: ref=(4, 2), Click 2: study=(6, 8), Click 3: bar_y=9 -> Δx = +2.000\n+50.00%
     ctrl.start_tool("measure_h")
     ctrl.on_left_click(_qt_pt(ax, 4.0, 2.0, canvas))
     ctrl.on_left_click(_qt_pt(ax, 6.0, 8.0, canvas))
@@ -116,7 +128,11 @@ def test_three_click_horizontal_measurement(qapp):
     assert m.orientation == "horizontal"
     assert m.delta() == pytest.approx(2.0, abs=1e-5)
     assert m.pct_delta() == pytest.approx(50.0, abs=1e-3)
-    assert m.formatted_text() == "\u0394x = +2.000\n(+50.00%)"
+    lbl = m.artists[-1]
+    assert lbl.get_ha() == "center"
+    assert lbl.get_va() == "bottom"
+    assert lbl._multialignment == "left"
+    assert m.formatted_text() == "\u0394x = +2.000\n     +50.00%"
 
     viewer.close()
     qapp.processEvents()
@@ -130,9 +146,10 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     ctrl.store.add(m)
 
     dlg = ElementEditorDialog(m, parent=canvas)
-    # Default is "both"
+    # Default is "both" and box_visible is False
     assert dlg._display_combo.currentData() == "both"
-    assert m.artists[-1].get_text() == "\u0394y = +1.000\n(+25.00%)"
+    assert dlg._box_shape_combo.isEnabled() is False
+    assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
 
     # Switch to Delta only
     dlg._display_combo.setCurrentIndex(1)
@@ -148,14 +165,35 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     dlg._display_combo.setCurrentIndex(0)
     dlg._decimals_spin.setValue(1)
     dlg._pct_decimals_spin.setValue(3)
-    assert m.artists[-1].get_text() == "\u0394y = +1.0\n(+25.000%)"
+    assert m.artists[-1].get_text() == "\u0394y = +1.0\n     +25.000%"
+
+    # Enable container box and switch shape (square / rounded / pill); label stays beside bar
+    dlg._box_chk.setChecked(True)
+    assert m.artists[-1].get_bbox_patch() is not None
+    assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(0.5)
+    assert dlg._outline_width_spin.isEnabled() is True
+    dlg._outline_width_spin.setValue(1.5)
+    assert m.box_linewidth == pytest.approx(1.5)
+    assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(1.5)
+    assert m.artists[-1].get_ha() == "left"
+    assert m.artists[-1].get_va() == "center"
+    assert m.artists[-1]._multialignment == "left"
+    assert m.artists[-1].get_position() == (8, 0)
+    for idx, expected_shape in ((1, "square"), (0, "rounded"), (2, "pill")):
+        dlg._box_shape_combo.setCurrentIndex(idx)
+        assert m.box_shape == expected_shape
+        assert m.artists[-1].get_bbox_patch() is not None
 
     # Cancel reverts everything cleanly
     dlg.reject()
     assert m.display_mode == "both"
     assert m.decimals == 3
     assert m.pct_decimals == 2
-    assert m.artists[-1].get_text() == "\u0394y = +1.000\n(+25.00%)"
+    assert m.box_visible is False
+    assert m.box_shape == "rounded"
+    assert m.box_linewidth == pytest.approx(0.5)
+    assert m.artists[-1].get_bbox_patch() is None
+    assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
 
     # Delete removes all artists
     ctrl.store.remove(m)
@@ -276,14 +314,14 @@ def test_context_menu_export_and_no_leaks(qapp, monkeypatch):
         canvas.draw()
         qapp.processEvents()
 
-        # Right-clicking over measurement exposes all reposition & edit actions
+        # Right-clicking over measurement exposes concise edit, reposition & delete actions
         m_menu = ctrl.build_context_menu(_qt_pt(ax, 8.5, 6.0, canvas), parent=canvas)
         m_texts = [a.text() for a in m_menu.actions() if a.text()]
-        assert any("Edit Vertical Measurement" in t for t in m_texts)
-        assert "Move Dimension Bar" in m_texts
-        assert "Move Reference" in m_texts
+        assert "Edit\u2026" in m_texts
+        assert "Move Bar" in m_texts
+        assert "Move Ref" in m_texts
         assert "Move Study" in m_texts
-        assert any("Delete Vertical Measurement" in t for t in m_texts)
+        assert "Delete" in m_texts
 
         monkeypatch.setattr(
             QtWidgets.QFileDialog,
@@ -348,6 +386,74 @@ def test_measurement_preview_clipping_custom_template_and_offscreen_hit(qapp):
     m_off.apply()
     margin_pt = _qt_pt(ax, 8.0, 15.0, canvas)
     assert m_off.hit_test(margin_pt.x(), margin_pt.y(), h, dpr) is None
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_measurement_axis_lock_default_and_space_unlock(qapp):
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot([0.0, 10.0], [0.0, 10.0], color="#0F172A")
+    ax.plot([0.0, 5.0], [0.0, 10.0], color="#2563EB")  # y = 2x
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 10.0)
+    viewer = pc._Viewer(pc._take_figures())
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.flush_resize()
+    qapp.processEvents()
+    ctrl = canvas.tool_controller
+
+    # Vertical measurement locks X to ref.x by default (Click 1 at (2, 2))
+    ctrl.start_tool("measure_v")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+    assert canvas.tool_overlay.axis_lock is not None
+    assert canvas.tool_overlay.axis_lock[1] == "x"
+    assert canvas.tool_overlay.axis_lock[2] == pytest.approx(2.0, abs=1e-5)
+
+    # Non-crossing line under vertical lock (y=2x at x=2 is y=4, far from cursor at y=8) must return None
+    ax.plot([2.2, 2.2], [7.0, 9.0], color="#DC2626")
+    canvas.draw()
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 2.2, 8.0, canvas))
+    assert canvas.tool_overlay.snap_result is None
+
+    # Hovering near sloped curve y = 2x around (6.0, 4.0) snaps to exact curve value at x=2.0 -> (2.0, 4.0)
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 6.0, 4.0, canvas))
+    snap = canvas.tool_overlay.snap_result
+    assert snap is not None
+    assert snap.x_data == pytest.approx(2.0, abs=1e-5)
+    assert snap.y_data == pytest.approx(4.0, abs=1e-2)
+
+    # Clicking unsnapped at (6.0, 7.0) while locked still records study.x == 2.0
+    ctrl.on_left_click(_qt_pt(ax, 6.0, 7.0, canvas))
+    assert canvas.tool_overlay.axis_lock is None  # cleared for Click 3/3
+    ctrl.on_left_click(_qt_pt(ax, 8.0, 5.0, canvas))
+    m_locked = ctrl.store.elements[-1]
+    assert m_locked.study[0] == pytest.approx(2.0, abs=1e-5)
+    assert m_locked.study[1] == pytest.approx(7.0, abs=1e-2)
+
+    # Press Space on Click 2/3 to unlock -> Click 2 at (6.0, 5.0) stays free (study.x == 6.0)
+    ctrl.start_tool("measure_v")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+    assert ctrl._axis_locked is True
+    _send_key(canvas, QtCore.Qt.Key.Key_Space)
+    qapp.processEvents()
+    assert ctrl._axis_locked is False
+    assert canvas.tool_overlay.axis_lock is None
+    ctrl.on_left_click(_qt_pt(ax, 6.0, 5.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 8.0, 4.0, canvas))
+    m_free = ctrl.store.elements[-1]
+    assert m_free.study[0] == pytest.approx(6.0, abs=1e-2)
+
+    # Horizontal measurement locks Y to ref.y by default
+    ctrl.start_tool("measure_h")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 3.0, canvas))
+    assert canvas.tool_overlay.axis_lock[1] == "y"
+    ctrl.on_left_click(_qt_pt(ax, 7.0, 8.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 9.0, canvas))
+    m_h = ctrl.store.elements[-1]
+    assert m_h.study[1] == pytest.approx(3.0, abs=1e-5)
 
     viewer.close()
     qapp.processEvents()

@@ -8,14 +8,51 @@ from .spatial import NO_LINE_STYLES, NO_MARKERS, ScaleTransform, axes_at_point
 
 SNAP_MODES = ("ALL", "LINE", "SCATTER", "OFF")
 SNAP_RADIUS_PX = 12.0
-INTERSECTION_RADIUS_FACTOR = 1.25
-VERTEX_PULL_PX = 5.0
-SCATTER_TIE_BIAS_PX = 2.0
+INTERSECTION_RADIUS_1X = 24.0
+DATUM_RADIUS_1X = 14.0
+VERTEX_RADIUS_1X = 11.0
+SCATTER_RADIUS_1X = 10.0
+SCATTER_CORE_RADIUS_1X = 5.0
+LINE_RADIUS_1X = 12.0
+INTERSECTION_LENS_PX = 42.0
+DATUM_LENS_PX = 24.0
+VERTEX_LENS_PX = 20.0
+SCATTER_LENS_PX = 18.0
+SCATTER_CORE_LENS_PX = 9.0
+LINE_LENS_PX = 20.0
+SPARSE_SEG_MIN_PX = 12.0
+HYSTERESIS_FACTOR = 1.20
+HYSTERESIS_DEADBAND_PX = 2.0
+MARKUP_TIE_BIAS_PX = 2.0
+SCATTER_OUTER_BIAS_PX = 2.5
 MAX_INTERSECTION_SEGS_PER_LINE = 32
 MAX_TOTAL_INTERSECTION_SEGS = 256
-MAX_CHUNK_PAIR_TESTS = 32
+MAX_CHUNK_PAIR_TESTS = 16
+MIN_SELF_CROSSING_SIN2 = math.sin(math.radians(5.0)) ** 2
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
+
+
+def _tier_radii(zoom: float, radius_px: float):
+    z = max(1.0, float(zoom))
+    s = float(radius_px) / SNAP_RADIUS_PX
+    if z <= 1.0:
+        return (
+            INTERSECTION_RADIUS_1X * s,
+            DATUM_RADIUS_1X * s,
+            VERTEX_RADIUS_1X * s,
+            SCATTER_RADIUS_1X * s,
+            SCATTER_CORE_RADIUS_1X * s,
+            LINE_RADIUS_1X * s,
+        )
+    return (
+        max(0.50, min(INTERSECTION_RADIUS_1X * s, INTERSECTION_LENS_PX * s / z)),
+        max(0.40, min(DATUM_RADIUS_1X * s, DATUM_LENS_PX * s / z)),
+        max(0.35, min(VERTEX_RADIUS_1X * s, VERTEX_LENS_PX * s / z)),
+        max(0.30, min(SCATTER_RADIUS_1X * s, SCATTER_LENS_PX * s / z)),
+        max(0.25, min(SCATTER_CORE_RADIUS_1X * s, SCATTER_CORE_LENS_PX * s / z)),
+        max(0.30, min(LINE_RADIUS_1X * s, LINE_LENS_PX * s / z)),
+    )
 
 
 @dataclass(frozen=True)
@@ -29,6 +66,7 @@ class SnapResult:
     distance_px: float
     artist: object
     second_artist: object = None
+    is_markup: bool = False
 
     def format_coord(self) -> str:
         try:
@@ -51,6 +89,7 @@ class _LineGroup:
     sx1: np.ndarray
     sy1: np.ndarray
     is_monotonic: bool = False
+    is_markup: bool = False
     max_chunks: int = MAX_INTERSECTION_SEGS_PER_LINE
     chunk_bounds: list[tuple[int, int]] | None = None
     cb_x0: np.ndarray | None = None
@@ -148,6 +187,10 @@ def _segment_intersections(
             | ((np.abs(a_qx1[:, None] - b_qx1[None, :]) < 1e-12) & (np.abs(a_qy1[:, None] - b_qy1[None, :]) < 1e-12))
         )
         valid &= ~shares_ep
+        len1_2 = d1x * d1x + d1y * d1y
+        len2_2 = d2x * d2x + d2y * d2y
+        # Ignore near-parallel (<5 deg) grazing crossings on retraced periodic curves.
+        valid &= (denom * denom) >= MIN_SELF_CROSSING_SIN2 * len1_2 * len2_2
         if a_qx0 is b_qx0:
             idx_i = np.arange(na)[:, None]
             idx_j = np.arange(nb)[None, :]
@@ -182,25 +225,31 @@ def _segment_intersections(
     return best_dist, best_ix, best_iy, i_idx, best_t
 
 
-def _eval_scatter_candidates(best_scatter, ax, artist, px, py, qx, qy, cx, cy, eff_r):
+def _eval_scatter_candidates(best, ax, artist, px, py, qx, qy, cx, cy, max_r, is_markup: bool = False, bias_artist=None, bias_px: float = 0.0):
     if len(px) == 0:
-        return best_scatter
+        return best
     d2 = (qx - cx) ** 2 + (qy - cy) ** 2
     k = int(np.argmin(d2))
     dist = math.sqrt(float(d2[k]))
-    if dist <= eff_r and (best_scatter is None or dist < best_scatter.distance_px):
-        xd, yd = _scale_to_data(ax, float(px[k]), float(py[k]))
-        return SnapResult(
-            kind="scatter",
-            x_qt=float(qx[k]),
-            y_qt=float(qy[k]),
-            x_data=xd,
-            y_data=yd,
-            axes=ax,
-            distance_px=dist,
-            artist=artist,
-        )
-    return best_scatter
+    if dist > max_r:
+        return best
+    eff_d = dist - (bias_px if (bias_artist is not None and artist is bias_artist) else 0.0)
+    if best is not None:
+        best_eff = best.distance_px - (bias_px if (bias_artist is not None and best.artist is bias_artist) else 0.0)
+        if eff_d >= best_eff:
+            return best
+    xd, yd = _scale_to_data(ax, float(px[k]), float(py[k]))
+    return SnapResult(
+        kind="scatter",
+        x_qt=float(qx[k]),
+        y_qt=float(qy[k]),
+        x_data=xd,
+        y_data=yd,
+        axes=ax,
+        distance_px=dist,
+        artist=artist,
+        is_markup=is_markup,
+    )
 
 
 def _group_chunks(g: _LineGroup):
@@ -302,6 +351,9 @@ def _group_intersections(ga: _LineGroup, gb: _LineGroup, cx: float, cy: float, i
     dx_arr = np.maximum(ox0_arr - cx, np.maximum(0.0, cx - ox1_arr))
     dy_arr = np.maximum(oy0_arr - cy, np.maximum(0.0, cy - oy1_arr))
     pair_dists = np.hypot(dx_arr, dy_arr)
+    if same_line:
+        # Test distinct-chunk crossings before diagonal same-chunk pairs so cur_r shrinks sooner.
+        pair_dists = np.where(pairs[:, 0] == pairs[:, 1], pair_dists + 1e-3, pair_dists)
     order = np.argsort(pair_dists)
 
     cur_r = int_r
@@ -349,6 +401,23 @@ def _group_intersections(ga: _LineGroup, gb: _LineGroup, cx: float, cy: float, i
     return best
 
 
+def _update_best_datum(best: SnapResult | None, cand: SnapResult, bias_artist, bias_px: float) -> SnapResult:
+    if best is None:
+        return cand
+    c_eff = cand.distance_px - (bias_px if (bias_artist is not None and cand.artist is bias_artist) else 0.0)
+    b_eff = best.distance_px - (bias_px if (bias_artist is not None and best.artist is bias_artist) else 0.0)
+    return cand if c_eff < b_eff else best
+
+
+def _is_true_endpoint(idx, sx: float, sy: float) -> bool:
+    if idx is None or len(idx.x) == 0:
+        return False
+    return (
+        (abs(sx - float(idx.x[0])) <= 1e-12 and abs(sy - float(idx.y[0])) <= 1e-12)
+        or (abs(sx - float(idx.x[-1])) <= 1e-12 and abs(sy - float(idx.y[-1])) <= 1e-12)
+    )
+
+
 def find_snap(
     figure,
     cx: float,
@@ -359,6 +428,7 @@ def find_snap(
     mode: str = "ALL",
     zoom: float = 1.0,
     radius_px: float = SNAP_RADIUS_PX,
+    prev_snap: SnapResult | None = None,
 ) -> SnapResult | None:
     if mode == "OFF" or figure is None or dpr <= 0 or spatial_cache is None:
         return None
@@ -368,23 +438,29 @@ def find_snap(
         return None
 
     z = max(1.0, float(zoom))
-    if z <= 1.0:
-        eff_r = float(radius_px)
-        int_r = eff_r * INTERSECTION_RADIUS_FACTOR
-        vertex_pull = min(eff_r, VERTEX_PULL_PX)
-    else:
-        # Keep lens-space capture radii comfortable across 6x-32x zoom while isolating subpixel targets.
-        eff_r = max(1.0, min(float(radius_px), 20.0 / z))
-        int_r = max(2.0, min(float(radius_px) * 1.5, 36.0 / z))
-        vertex_pull = min(eff_r, max(0.8, 10.0 / z))
-    q_r = int_r
+    r_int, r_datum, r_vert, r_scatter, r_scatter_core, r_line = _tier_radii(z, radius_px)
+
+    prev_is_int = prev_snap is not None and prev_snap.kind == "intersection"
+    prev_is_datum = (
+        prev_snap is not None
+        and prev_snap.is_markup
+        and prev_snap.kind in ("scatter", "line_vertex")
+    )
+    int_cap_r = r_int * HYSTERESIS_FACTOR if prev_is_int else r_int
+    datum_cap_r = r_datum * HYSTERESIS_FACTOR if prev_is_datum else r_datum
+    datum_bias_artist = prev_snap.artist if prev_is_datum else None
+    datum_bias_px = (HYSTERESIS_DEADBAND_PX / z) if prev_is_datum else 0.0
+    markup_bias = MARKUP_TIE_BIAS_PX / z
 
     want_scatter = mode in ("ALL", "SCATTER")
     want_line = mode in ("ALL", "LINE")
 
+    best_datum: SnapResult | None = None
+    best_vertex: SnapResult | None = None
     best_scatter: SnapResult | None = None
     best_line: SnapResult | None = None
     line_groups: list[_LineGroup] = []
+    axes_transforms: list[tuple[object, ScaleTransform]] = []
 
     # Budget intersection segments per visible line so dense early curves cannot starve later lines.
     n_stroked_lines = sum(
@@ -400,48 +476,81 @@ def find_snap(
         max(4, MAX_TOTAL_INTERSECTION_SEGS // max(1, n_stroked_lines)),
     )
 
+    def _eval_line_markers(ax, line, idx, st, is_markup: bool, allow_line_vertex: bool = False):
+        nonlocal best_datum, best_scatter, best_vertex
+        vx, vy = idx.query_vertices(
+            dxmin if is_markup else sc_xmin,
+            dymin if is_markup else sc_ymin,
+            dxmax if is_markup else sc_xmax,
+            dymax if is_markup else sc_ymax,
+        )
+        if not len(vx):
+            return
+        qx, qy = st.scale_to_qt(vx, vy)
+        if is_markup:
+            best_datum = _eval_scatter_candidates(
+                best_datum,
+                ax,
+                line,
+                vx,
+                vy,
+                qx,
+                qy,
+                cx,
+                cy,
+                datum_cap_r,
+                is_markup=True,
+                bias_artist=datum_bias_artist,
+                bias_px=datum_bias_px,
+            )
+        elif want_scatter:
+            best_scatter = _eval_scatter_candidates(
+                best_scatter, ax, line, vx, vy, qx, qy, cx, cy, r_scatter
+            )
+        elif allow_line_vertex:
+            d2 = (qx - cx) ** 2 + (qy - cy) ** 2
+            vk = int(np.argmin(d2))
+            vd = math.sqrt(float(d2[vk]))
+            if vd <= r_vert and (best_vertex is None or vd < best_vertex.distance_px):
+                xd, yd = _scale_to_data(ax, float(vx[vk]), float(vy[vk]))
+                best_vertex = SnapResult(
+                    kind="line_vertex",
+                    x_qt=float(qx[vk]),
+                    y_qt=float(qy[vk]),
+                    x_data=xd,
+                    y_data=yd,
+                    axes=ax,
+                    distance_px=vd,
+                    artist=line,
+                )
+
     for ax in axes_list:
         st = ScaleTransform.from_axes(ax, canvas_h, dpr)
         if st is None:
             continue
+        axes_transforms.append((ax, st))
         sxmin, symin, sxmax, symax = st.qt_box_to_scale(
-            cx - q_r, cy - q_r, cx + q_r, cy + q_r
+            cx - int_cap_r, cy - int_cap_r, cx + int_cap_r, cy + int_cap_r
         )
-
-        if want_scatter:
-            for col in ax.collections:
-                if not col.get_visible():
-                    continue
-                if not isinstance(col, PathCollection) or col.get_offset_transform() != ax.transData:
-                    continue
-                idx, pending = spatial_cache.get_scatter_index(ax, col)
-                if pending or idx is None:
-                    continue
-                px, py, _orig = idx.query_points(sxmin, symin, sxmax, symax)
-                if len(px):
-                    qx, qy = st.scale_to_qt(px, py)
-                    best_scatter = _eval_scatter_candidates(
-                        best_scatter, ax, col, px, py, qx, qy, cx, cy, eff_r
-                    )
+        dxmin, dymin, dxmax, dymax = st.qt_box_to_scale(
+            cx - datum_cap_r, cy - datum_cap_r, cx + datum_cap_r, cy + datum_cap_r
+        )
+        sc_xmin, sc_ymin, sc_xmax, sc_ymax = st.qt_box_to_scale(
+            cx - r_scatter, cy - r_scatter, cx + r_scatter, cy + r_scatter
+        )
 
         for line in ax.get_lines():
             if not line.get_visible() or getattr(line, "_pc_non_snappable", False):
                 continue
             ls = line.get_linestyle()
             marker = line.get_marker()
-
-            if want_scatter and ls in NO_LINE_STYLES and marker not in NO_MARKERS:
-                idx, pending = spatial_cache.get_line_index(ax, line)
-                if not pending and idx is not None:
-                    vx, vy = idx.query_vertices(sxmin, symin, sxmax, symax)
-                    if len(vx):
-                        qx, qy = st.scale_to_qt(vx, vy)
-                        best_scatter = _eval_scatter_candidates(
-                            best_scatter, ax, line, vx, vy, qx, qy, cx, cy, eff_r
-                        )
-                continue
+            is_markup = bool(getattr(line, "_pc_markup", False))
 
             if ls in NO_LINE_STYLES:
+                if want_scatter and marker not in NO_MARKERS:
+                    idx, pending = spatial_cache.get_line_index(ax, line)
+                    if not pending and idx is not None:
+                        _eval_line_markers(ax, line, idx, st, is_markup)
                 continue
 
             if not want_line:
@@ -449,12 +558,7 @@ def find_snap(
                 if want_scatter and marker not in NO_MARKERS:
                     idx, pending = spatial_cache.get_line_index(ax, line)
                     if not pending and idx is not None and len(idx.x) == 1:
-                        vx, vy = idx.query_vertices(sxmin, symin, sxmax, symax)
-                        if len(vx):
-                            qx, qy = st.scale_to_qt(vx, vy)
-                            best_scatter = _eval_scatter_candidates(
-                                best_scatter, ax, line, vx, vy, qx, qy, cx, cy, eff_r
-                            )
+                        _eval_line_markers(ax, line, idx, st, is_markup)
                 continue
 
             idx, pending = spatial_cache.get_line_index(ax, line)
@@ -464,36 +568,14 @@ def find_snap(
                 sx0, sy0, sx1, sy1 = idx.query_segments(sxmin, symin, sxmax, symax)
                 if len(sx0) == 0:
                     if marker not in NO_MARKERS:
-                        vx, vy = idx.query_vertices(sxmin, symin, sxmax, symax)
-                        if len(vx):
-                            qx, qy = st.scale_to_qt(vx, vy)
-                            if want_scatter:
-                                best_scatter = _eval_scatter_candidates(
-                                    best_scatter, ax, line, vx, vy, qx, qy, cx, cy, eff_r
-                                )
-                            else:
-                                d2 = (qx - cx) ** 2 + (qy - cy) ** 2
-                                vk = int(np.argmin(d2))
-                                vd = math.sqrt(float(d2[vk]))
-                                if vd <= eff_r and (best_line is None or vd < best_line.distance_px):
-                                    xd, yd = _scale_to_data(ax, float(vx[vk]), float(vy[vk]))
-                                    best_line = SnapResult(
-                                        kind="line_vertex",
-                                        x_qt=float(qx[vk]),
-                                        y_qt=float(qy[vk]),
-                                        x_data=xd,
-                                        y_data=yd,
-                                        axes=ax,
-                                        distance_px=vd,
-                                        artist=line,
-                                    )
+                        _eval_line_markers(ax, line, idx, st, is_markup, allow_line_vertex=True)
                     continue
                 qx0, qy0 = st.scale_to_qt(sx0, sy0)
                 qx1, qy1 = st.scale_to_qt(sx1, sy1)
                 has_real_vertices = True
             else:
                 qx0, qy0, qx1, qy1, has_real_vertices = _extract_dynamic_line_segments_qt(
-                    line, ax, canvas_h, dpr, cx, cy, q_r
+                    line, ax, canvas_h, dpr, cx, cy, int_cap_r
                 )
                 if len(qx0) == 0:
                     continue
@@ -513,43 +595,84 @@ def find_snap(
 
             k = int(np.argmin(dist))
             d_best = float(dist[k])
-            if d_best <= eff_r:
-                snap_kind = "line"
-                snap_qx = float(proj_x[k])
-                snap_qy = float(proj_y[k])
-                tk = float(t[k])
-                snap_sx = float(sx0[k] + tk * (sx1[k] - sx0[k]))
-                snap_sy = float(sy0[k] + tk * (sy1[k] - sy0[k]))
-                snap_d = d_best
 
-                if has_real_vertices:
-                    d0 = math.hypot(float(qx0[k]) - cx, float(qy0[k]) - cy)
-                    d1 = math.hypot(float(qx1[k]) - cx, float(qy1[k]) - cy)
-                    if d0 <= vertex_pull or d1 <= vertex_pull:
-                        snap_kind = "line_vertex"
-                        if d0 <= d1:
-                            snap_qx, snap_qy = float(qx0[k]), float(qy0[k])
-                            snap_sx, snap_sy = float(sx0[k]), float(sy0[k])
-                            snap_d = d0
+            # T2 (markup polyline vertex) or T3 (sparse/endpoint/marked data vertex)
+            if has_real_vertices:
+                d0 = math.hypot(float(qx0[k]) - cx, float(qy0[k]) - cy)
+                d1 = math.hypot(float(qx1[k]) - cx, float(qy1[k]) - cy)
+                if is_markup:
+                    vd, vqx, vqy, vsx, vsy = (
+                        (d0, float(qx0[k]), float(qy0[k]), float(sx0[k]), float(sy0[k]))
+                        if d0 <= d1
+                        else (d1, float(qx1[k]), float(qy1[k]), float(sx1[k]), float(sy1[k]))
+                    )
+                    if vd <= datum_cap_r:
+                        xd, yd = _scale_to_data(ax, vsx, vsy)
+                        best_datum = _update_best_datum(
+                            best_datum,
+                            SnapResult(
+                                kind="line_vertex",
+                                x_qt=vqx,
+                                y_qt=vqy,
+                                x_data=xd,
+                                y_data=yd,
+                                axes=ax,
+                                distance_px=vd,
+                                artist=line,
+                                is_markup=True,
+                            ),
+                            datum_bias_artist,
+                            datum_bias_px,
+                        )
+                else:
+                    has_markers = marker not in NO_MARKERS
+                    seg_sparse = math.hypot(float(dx[k]), float(dy[k])) * z >= SPARSE_SEG_MIN_PX
+                    ok0 = d0 <= r_vert and (has_markers or seg_sparse or _is_true_endpoint(idx, float(sx0[k]), float(sy0[k])))
+                    ok1 = d1 <= r_vert and (has_markers or seg_sparse or _is_true_endpoint(idx, float(sx1[k]), float(sy1[k])))
+                    if ok0 or ok1:
+                        if ok0 and (not ok1 or d0 <= d1):
+                            vd, vqx, vqy, vsx, vsy = d0, float(qx0[k]), float(qy0[k]), float(sx0[k]), float(sy0[k])
                         else:
-                            snap_qx, snap_qy = float(qx1[k]), float(qy1[k])
-                            snap_sx, snap_sy = float(sx1[k]), float(sy1[k])
-                            snap_d = d1
+                            vd, vqx, vqy, vsx, vsy = d1, float(qx1[k]), float(qy1[k]), float(sx1[k]), float(sy1[k])
+                        if best_vertex is None or vd < best_vertex.distance_px:
+                            xd, yd = _scale_to_data(ax, vsx, vsy)
+                            best_vertex = SnapResult(
+                                kind="line_vertex",
+                                x_qt=vqx,
+                                y_qt=vqy,
+                                x_data=xd,
+                                y_data=yd,
+                                axes=ax,
+                                distance_px=vd,
+                                artist=line,
+                            )
 
-                if best_line is None or snap_d < best_line.distance_px:
+            # T5 continuous line projection (construction lines tie-break over data lines)
+            if d_best <= r_line:
+                eff_d = d_best - (markup_bias if is_markup else 0.0)
+                best_eff = (
+                    best_line.distance_px - (markup_bias if best_line.is_markup else 0.0)
+                    if best_line is not None
+                    else float("inf")
+                )
+                if eff_d < best_eff:
+                    tk = float(t[k])
+                    snap_sx = float(sx0[k] + tk * (sx1[k] - sx0[k]))
+                    snap_sy = float(sy0[k] + tk * (sy1[k] - sy0[k]))
                     xd, yd = _scale_to_data(ax, snap_sx, snap_sy)
                     best_line = SnapResult(
-                        kind=snap_kind,
-                        x_qt=snap_qx,
-                        y_qt=snap_qy,
+                        kind="line",
+                        x_qt=float(proj_x[k]),
+                        y_qt=float(proj_y[k]),
                         x_data=xd,
                         y_data=yd,
                         axes=ax,
-                        distance_px=snap_d,
+                        distance_px=d_best,
                         artist=line,
+                        is_markup=is_markup,
                     )
 
-            near = np.flatnonzero(dist <= int_r)
+            near = np.flatnonzero(dist <= int_cap_r)
             if len(near):
                 is_monotonic = idx is not None and idx.mode in ("monotonic_asc", "monotonic_desc")
                 line_groups.append(
@@ -565,28 +688,50 @@ def find_snap(
                         sx1=sx1[near],
                         sy1=sy1[near],
                         is_monotonic=is_monotonic,
+                        is_markup=is_markup,
                         max_chunks=max(1, int(per_line_cap)),
                     )
                 )
 
+    # T1: Intersections ALWAYS evaluated before 1M scatter pass and short-circuit immediately on hit.
     if want_line and line_groups:
         best_int = None
+        best_eff_int = float("inf")
+        prev_pair = (
+            frozenset((id(prev_snap.artist), id(prev_snap.second_artist)))
+            if prev_is_int and prev_snap.second_artist is not None
+            else None
+        )
+        max_bias = markup_bias + ((HYSTERESIS_DEADBAND_PX / z) if prev_is_int else 0.0)
+        cur_int_r = int_cap_r
         num_groups = len(line_groups)
+
+        def _consider_int(hit, ga, second_artist, pair_is_markup: bool):
+            nonlocal best_int, best_eff_int, cur_int_r
+            if hit is None:
+                return
+            bias = markup_bias if pair_is_markup else 0.0
+            if prev_pair is not None and frozenset((id(ga.artist), id(second_artist))) == prev_pair:
+                bias += HYSTERESIS_DEADBAND_PX / z
+            eff = hit[0] - bias
+            if eff < best_eff_int:
+                best_eff_int = eff
+                best_int = (*hit, ga, second_artist, pair_is_markup)
+                cur_int_r = min(int_cap_r, hit[0] + max_bias)
+
         for i in range(num_groups):
             ga = line_groups[i]
-            # Self-intersections for a crossing polyline (skip monotonic-X curves which cannot self-cross)
+            # Self-intersections for a crossing polyline (skip monotonic & 1-segment lines)
             if not ga.is_monotonic and len(ga.qx0) >= 2:
-                hit = _group_intersections(ga, ga, cx, cy, int_r, same_line=True)
-                if hit is not None and (best_int is None or hit[0] < best_int[0]):
-                    best_int = (*hit, ga, ga.artist)
+                hit = _group_intersections(ga, ga, cx, cy, cur_int_r, same_line=True)
+                _consider_int(hit, ga, ga.artist, ga.is_markup)
             for j in range(i + 1, num_groups):
                 gb = line_groups[j]
-                hit = _group_intersections(ga, gb, cx, cy, int_r, same_line=False)
-                if hit is not None and (best_int is None or hit[0] < best_int[0]):
-                    best_int = (*hit, ga, gb.artist)
+                hit = _group_intersections(ga, gb, cx, cy, cur_int_r, same_line=False)
+                _consider_int(hit, ga, gb.artist, ga.is_markup or gb.is_markup)
 
         if best_int is not None:
-            b_dist, b_ix, b_iy, seg_i, t_a, ga, second_artist = best_int
+            b_dist, b_ix, b_iy, seg_i, t_a, ga, second_artist, pair_is_markup = best_int
             t_clamped = max(0.0, min(1.0, t_a))
             sx = float(ga.sx0[seg_i] + t_clamped * (ga.sx1[seg_i] - ga.sx0[seg_i]))
             sy = float(ga.sy0[seg_i] + t_clamped * (ga.sy1[seg_i] - ga.sy0[seg_i]))
@@ -601,10 +746,43 @@ def find_snap(
                 distance_px=b_dist,
                 artist=ga.artist,
                 second_artist=second_artist,
+                is_markup=pair_is_markup,
             )
 
+    # T2: User construction datums (short-circuit before 1M scatter pass)
+    if best_datum is not None:
+        return best_datum
+
+    # T3: Sparse / endpoint / marked line vertices (short-circuit before 1M scatter pass)
+    if best_vertex is not None:
+        return best_vertex
+
+    # T4: Scatter collections queried only when T1-T3 missed, using the tighter r_scatter box
+    if want_scatter:
+        for ax, st in axes_transforms:
+            sc_xmin, sc_ymin, sc_xmax, sc_ymax = st.qt_box_to_scale(
+                cx - r_scatter, cy - r_scatter, cx + r_scatter, cy + r_scatter
+            )
+            for col in ax.collections:
+                if not col.get_visible():
+                    continue
+                if not isinstance(col, PathCollection) or col.get_offset_transform() != ax.transData:
+                    continue
+                idx, pending = spatial_cache.get_scatter_index(ax, col)
+                if pending or idx is None:
+                    continue
+                px, py, _orig = idx.query_points(sc_xmin, sc_ymin, sc_xmax, sc_ymax)
+                if len(px):
+                    qx, qy = st.scale_to_qt(px, py)
+                    best_scatter = _eval_scatter_candidates(
+                        best_scatter, ax, col, px, py, qx, qy, cx, cy, r_scatter
+                    )
+
+    # T4 vs T5: direct-hit core wins strictly; outside core, slight scatter bias keeps curves glideable
     if best_scatter is not None and best_line is not None:
-        if best_scatter.distance_px <= best_line.distance_px + SCATTER_TIE_BIAS_PX / z:
+        if best_scatter.distance_px <= r_scatter_core:
+            return best_scatter
+        if best_scatter.distance_px <= best_line.distance_px + SCATTER_OUTER_BIAS_PX / z:
             return best_scatter
         return best_line
     return best_scatter or best_line
