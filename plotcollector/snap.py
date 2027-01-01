@@ -229,7 +229,9 @@ def find_snap(
         1
         for ax in axes_list
         for line in ax.get_lines()
-        if line.get_visible() and line.get_linestyle() not in NO_LINE_STYLES
+        if line.get_visible()
+        and not getattr(line, "_pc_non_snappable", False)
+        and line.get_linestyle() not in NO_LINE_STYLES
     )
     per_line_cap = min(
         MAX_INTERSECTION_SEGS_PER_LINE,
@@ -261,7 +263,7 @@ def find_snap(
                     )
 
         for line in ax.get_lines():
-            if not line.get_visible():
+            if not line.get_visible() or getattr(line, "_pc_non_snappable", False):
                 continue
             ls = line.get_linestyle()
             marker = line.get_marker()

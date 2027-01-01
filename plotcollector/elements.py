@@ -10,7 +10,63 @@ from .spatial import ScaleTransform, plot_is_dark
 LINESTYLES = ("-", "--", ":", "-.")
 MARKERS = ("o", "s", "^", "D", "x", "+", ".", "None")
 ARROWSTYLES = ("->", "-|>", "-", "fancy")
+MEASURE_DISPLAY_MODES = (
+    ("both", "Delta & %"),
+    ("delta", "Delta only"),
+    ("pct", "% only"),
+)
 DEFAULT_MARKUP_ZORDER = 10.0
+
+
+def scale_midpoint(ax, a: float, b: float, is_x: bool) -> float:
+    scale = ax.get_xscale() if is_x else ax.get_yscale()
+    if scale == "linear":
+        return 0.5 * (a + b)
+    try:
+        if is_x:
+            pts = ax.transScale.transform([[a, 1.0], [b, 1.0]])
+            mid = 0.5 * (float(pts[0, 0]) + float(pts[1, 0]))
+            res = float(ax.transScale.inverted().transform([[mid, pts[0, 1]]])[0, 0])
+        else:
+            pts = ax.transScale.transform([[1.0, a], [1.0, b]])
+            mid = 0.5 * (float(pts[0, 1]) + float(pts[1, 1]))
+            res = float(ax.transScale.inverted().transform([[pts[0, 0], mid]])[0, 1])
+        if math.isfinite(res):
+            return res
+    except Exception:
+        pass
+    return 0.5 * (a + b)
+
+
+def format_measurement_text(
+    orientation: str,
+    ref_val: float,
+    study_val: float,
+    decimals: int = 3,
+    pct_decimals: int = 2,
+    display_mode: str = "both",
+    label_text: str = "",
+) -> str:
+    axis_sym = "\u0394y" if orientation == "vertical" else "\u0394x"
+    d_str = f"{(study_val - ref_val):+.{decimals}f}"
+    pct = None if abs(ref_val) <= 1e-15 else (study_val / ref_val - 1.0) * 100.0
+    p_str = f"{pct:+.{pct_decimals}f}%" if pct is not None else "N/A"
+    raw = label_text.strip()
+    if raw:
+        try:
+            return raw.format(
+                delta=d_str,
+                pct=p_str,
+                ref=f"{ref_val:.{decimals}f}",
+                study=f"{study_val:.{decimals}f}",
+            )
+        except (KeyError, ValueError, IndexError):
+            return label_text
+    if display_mode == "delta":
+        return f"{axis_sym} = {d_str}"
+    if display_mode == "pct":
+        return p_str
+    return f"{axis_sym} = {d_str}\n({p_str})" if pct is not None else f"{axis_sym} = {d_str}"
 
 
 def qt_to_data(ax, x_qt: float, y_qt: float, canvas_h: float, dpr: float) -> tuple[float, float] | None:
@@ -700,6 +756,12 @@ class CalloutElement(MarkupElement):
         self._request_draw()
 
     def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
+        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
+        if st is None or not (
+            st.ax_x0 - radius_px <= x_qt <= st.ax_x1 + radius_px
+            and st.ax_y0 - radius_px <= y_qt <= st.ax_y1 + radius_px
+        ):
+            return None
         best = None
         if self.artists:
             td = _text_artist_hit(self.artists[0], x_qt, y_qt, canvas_h, dpr)
@@ -799,6 +861,232 @@ class TextElement(MarkupElement):
         painter.setPen(QtGui.QPen(self._highlight_color(is_dark), 2.0, QtCore.Qt.PenStyle.DashLine))
         painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
         painter.drawRect(QtCore.QRectF(pt[0] - 4.0, pt[1] - 20.0, 48.0, 24.0))
+        painter.restore()
+
+
+class MeasurementElement(MarkupElement):
+    def __init__(
+        self,
+        axes,
+        orientation: str,
+        ref: tuple[float, float],
+        study: tuple[float, float],
+        bar_pos: float,
+        color: str | None = None,
+        linewidth: float = 1.5,
+        fontsize: float = 9.0,
+        decimals: int = 3,
+        pct_decimals: int = 2,
+        display_mode: str = "both",
+        box_visible: bool = True,
+        label_text: str = "",
+        alpha: float = 1.0,
+    ):
+        super().__init__(axes, color=color, alpha=alpha)
+        self.orientation = "vertical" if orientation == "vertical" else "horizontal"
+        self.kind = "measure_v" if self.orientation == "vertical" else "measure_h"
+        self.display_name = (
+            "Vertical Measurement" if self.orientation == "vertical" else "Horizontal Measurement"
+        )
+        self.ref = (float(ref[0]), float(ref[1]))
+        self.study = (float(study[0]), float(study[1]))
+        self.bar_pos = float(bar_pos)
+        self.linewidth = float(linewidth)
+        self.fontsize = float(fontsize)
+        self.decimals = int(decimals)
+        self.pct_decimals = int(pct_decimals)
+        self.display_mode = display_mode if display_mode in ("both", "delta", "pct") else "both"
+        self.box_visible = bool(box_visible)
+        self.label_text = str(label_text)
+
+    def ref_value(self) -> float:
+        return self.ref[1] if self.orientation == "vertical" else self.ref[0]
+
+    def study_value(self) -> float:
+        return self.study[1] if self.orientation == "vertical" else self.study[0]
+
+    def delta(self) -> float:
+        return self.study_value() - self.ref_value()
+
+    def pct_delta(self) -> float | None:
+        r = self.ref_value()
+        if abs(r) <= 1e-15:
+            return None
+        return (self.study_value() / r - 1.0) * 100.0
+
+    def formatted_text(self) -> str:
+        return format_measurement_text(
+            self.orientation,
+            self.ref_value(),
+            self.study_value(),
+            decimals=self.decimals,
+            pct_decimals=self.pct_decimals,
+            display_mode=self.display_mode,
+            label_text=self.label_text,
+        )
+
+    def reposition_modes(self) -> list[tuple[str, str]]:
+        return [
+            ("move_bar", "Move Dimension Bar"),
+            ("move_ref", "Move Reference"),
+            ("move_study", "Move Study"),
+        ]
+
+    def snapshot(self) -> dict:
+        return {
+            "orientation": self.orientation,
+            "ref": self.ref,
+            "study": self.study,
+            "bar_pos": self.bar_pos,
+            "color": self.color,
+            "linewidth": self.linewidth,
+            "fontsize": self.fontsize,
+            "decimals": self.decimals,
+            "pct_decimals": self.pct_decimals,
+            "display_mode": self.display_mode,
+            "box_visible": self.box_visible,
+            "label_text": self.label_text,
+            "alpha": self.alpha,
+        }
+
+    def _bar_and_witness_segments_data(self):
+        xr, yr = self.ref
+        xs, ys = self.study
+        if self.orientation == "vertical":
+            bx = self.bar_pos
+            bar = ((bx, yr), (bx, ys))
+            w1 = ((xr, yr), (bx, yr))
+            w2 = ((xs, ys), (bx, ys))
+            label_pos = (bx, scale_midpoint(self.axes, yr, ys, is_x=False))
+        else:
+            by = self.bar_pos
+            bar = ((xr, by), (xs, by))
+            w1 = ((xr, yr), (xr, by))
+            w2 = ((xs, ys), (xs, by))
+            label_pos = (scale_midpoint(self.axes, xr, xs, is_x=True), by)
+        return bar, w1, w2, label_pos
+
+    def apply(self):
+        self._clear_artists()
+        bar, w1, w2, label_pos = self._bar_and_witness_segments_data()
+        vertical = self.orientation == "vertical"
+        with self._preserve_axes_limits():
+            w_lw = max(0.8, self.linewidth * 0.65)
+            w_alpha = self.alpha * 0.75
+            for seg in (w1, w2):
+                (wl,) = self.axes.plot(
+                    [seg[0][0], seg[1][0]],
+                    [seg[0][1], seg[1][1]],
+                    linestyle=":",
+                    linewidth=w_lw,
+                    color=self.color,
+                    alpha=w_alpha,
+                    zorder=DEFAULT_MARKUP_ZORDER,
+                )
+                wl._pc_non_snappable = True
+                self.artists.append(wl)
+
+            (pts,) = self.axes.plot(
+                [self.ref[0], self.study[0]],
+                [self.ref[1], self.study[1]],
+                linestyle="None",
+                marker="o",
+                markersize=3.5,
+                color=self.color,
+                alpha=self.alpha,
+                zorder=DEFAULT_MARKUP_ZORDER + 0.02,
+            )
+            pts._pc_non_snappable = True
+            self.artists.append(pts)
+
+            if bar[0] != bar[1]:
+                arrow = self.axes.annotate(
+                    "",
+                    xy=bar[1],
+                    xytext=bar[0],
+                    xycoords="data",
+                    textcoords="data",
+                    annotation_clip=False,
+                    arrowprops={
+                        "arrowstyle": "<->",
+                        "color": self.color,
+                        "linewidth": self.linewidth,
+                        "alpha": self.alpha,
+                        "shrinkA": 0,
+                        "shrinkB": 0,
+                    },
+                    zorder=DEFAULT_MARKUP_ZORDER + 0.05,
+                )
+                if arrow.arrow_patch is not None:
+                    arrow.arrow_patch.set_clip_box(self.axes.bbox)
+                    arrow.arrow_patch.set_clip_on(True)
+                self.artists.append(arrow)
+
+            if self.box_visible:
+                offset = (0, 0)
+                ha, va = "center", "center"
+                bbox = _label_bbox(self.axes, self.alpha)
+            else:
+                offset = (6, 0) if vertical else (0, 6)
+                ha = "left" if vertical else "center"
+                va = "center" if vertical else "bottom"
+                bbox = None
+            lbl = self.axes.annotate(
+                self.formatted_text(),
+                xy=label_pos,
+                xycoords="data",
+                xytext=offset,
+                textcoords="offset points",
+                ha=ha,
+                va=va,
+                multialignment="center",
+                color=self.color,
+                fontsize=self.fontsize,
+                alpha=self.alpha,
+                bbox=bbox,
+                zorder=DEFAULT_MARKUP_ZORDER + 0.1,
+            )
+            self.artists.append(lbl)
+        self._request_draw()
+
+    def hit_test(self, x_qt, y_qt, canvas_h, dpr, radius_px=10.0):
+        st = ScaleTransform.from_axes(self.axes, canvas_h, dpr)
+        if st is None or not (
+            st.ax_x0 - radius_px <= x_qt <= st.ax_x1 + radius_px
+            and st.ax_y0 - radius_px <= y_qt <= st.ax_y1 + radius_px
+        ):
+            return None
+        best = None
+        if self.artists:
+            td = _text_artist_hit(self.artists[-1], x_qt, y_qt, canvas_h, dpr)
+            if td is not None and td <= radius_px:
+                best = td
+        bar, w1, w2, _lbl = self._bar_and_witness_segments_data()
+        for seg in (bar, w1, w2):
+            p0 = data_to_qt(self.axes, seg[0][0], seg[0][1], canvas_h, dpr)
+            p1 = data_to_qt(self.axes, seg[1][0], seg[1][1], canvas_h, dpr)
+            if p0 is None or p1 is None:
+                continue
+            sd = _point_to_segment_dist(x_qt, y_qt, p0[0], p0[1], p1[0], p1[1])
+            if sd <= radius_px and (best is None or sd < best):
+                best = sd
+        return best
+
+    def paint_highlight(self, painter, canvas_h, dpr, is_dark):
+        bar, w1, w2, _lbl = self._bar_and_witness_segments_data()
+        color = self._highlight_color(is_dark)
+        painter.save()
+        painter.setPen(QtGui.QPen(color, 2.5))
+        for seg in (bar, w1, w2):
+            p0 = data_to_qt(self.axes, seg[0][0], seg[0][1], canvas_h, dpr)
+            p1 = data_to_qt(self.axes, seg[1][0], seg[1][1], canvas_h, dpr)
+            if p0 is not None and p1 is not None:
+                painter.drawLine(QtCore.QLineF(p0[0], p0[1], p1[0], p1[1]))
+        painter.setBrush(color)
+        for pt_d in (self.ref, self.study):
+            pq = data_to_qt(self.axes, pt_d[0], pt_d[1], canvas_h, dpr)
+            if pq is not None:
+                painter.drawEllipse(QtCore.QPointF(pq[0], pq[1]), 4.0, 4.0)
         painter.restore()
 
 

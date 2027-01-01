@@ -9,12 +9,15 @@ from .elements import (
     HLineElement,
     MarkupElement,
     MarkupStore,
+    MeasurementElement,
     PointElement,
     PolylineElement,
     TextElement,
     VLineElement,
     data_to_qt,
+    format_measurement_text,
     qt_to_data,
+    scale_midpoint,
 )
 from .spatial import ScaleTransform, axes_at_point, plot_is_dark
 
@@ -27,6 +30,8 @@ _TOOL_META = {
     "point": ("Point", "Click to place point"),
     "callout": ("Callout Annotation", "Click 1/2: Pick anchor point"),
     "text": ("Text Note", "Click to place text note"),
+    "measure_v": ("Vertical Measurement", "Click 1/3: Pick reference point"),
+    "measure_h": ("Horizontal Measurement", "Click 1/3: Pick reference point"),
     "edit": ("Edit Element", "Hover & click any markup to edit \u00b7 Del to delete"),
 }
 
@@ -87,6 +92,9 @@ class ToolController(QtCore.QObject):
             "move_anchor": "Click new anchor point for callout",
             "move_vertex": "Click near a vertex to pick it, then click its new location",
             "redraw": "Click new vertices \u00b7 Enter or double-click to finish",
+            "move_bar": "Click to position dimension bar",
+            "move_ref": "Click new reference point (Pt 1)",
+            "move_study": "Click new study point (Pt 2)",
         }
         overlay = getattr(self._canvas, "tool_overlay", None)
         if overlay is not None:
@@ -240,6 +248,17 @@ class ToolController(QtCore.QObject):
             self._finish_tool()
             return True
 
+        if isinstance(elem, MeasurementElement):
+            if kind == "move_bar":
+                elem.bar_pos = xd if elem.orientation == "vertical" else yd
+            elif kind == "move_ref":
+                elem.ref = (xd, yd)
+            elif kind == "move_study":
+                elem.study = (xd, yd)
+            elem.apply()
+            self._finish_tool()
+            return True
+
         if isinstance(elem, HLineElement):
             elem.y = yd
             elem.apply()
@@ -346,6 +365,23 @@ class ToolController(QtCore.QObject):
                 elem.apply()
                 self.store.add(elem)
                 self._finish_tool()
+        elif self.mode in ("measure_v", "measure_h"):
+            if not self._points:
+                self._anchor_axes = ax
+                self._points.append((xd, yd))
+                self._set_instruction("Click 2/3: Pick study point")
+            elif len(self._points) == 1:
+                self._points.append((xd, yd))
+                self._set_instruction("Click 3/3: Position dimension bar")
+            else:
+                orientation = "vertical" if self.mode == "measure_v" else "horizontal"
+                bar_pos = xd if orientation == "vertical" else yd
+                elem = MeasurementElement(
+                    self._anchor_axes, orientation, self._points[0], self._points[1], bar_pos
+                )
+                elem.apply()
+                self.store.add(elem)
+                self._finish_tool()
         return True
 
     def _commit_polyline(self) -> bool:
@@ -446,6 +482,14 @@ class ToolController(QtCore.QObject):
             ("text", "Text Note"),
         ):
             act = ann_menu.addAction(label)
+            act.triggered.connect(lambda _c=False, m=mode: self.start_tool(m))
+
+        meas_menu = menu.addMenu("Measure")
+        for mode, label in (
+            ("measure_v", "Vertical Measurement (\u0394y)"),
+            ("measure_h", "Horizontal Measurement (\u0394x)"),
+        ):
+            act = meas_menu.addAction(label)
             act.triggered.connect(lambda _c=False, m=mode: self.start_tool(m))
 
         menu.addSeparator()
@@ -552,6 +596,32 @@ class ToolController(QtCore.QObject):
                         painter.drawLine(QtCore.QLineF(np_qt[0], np_qt[1], tx, ty))
                 painter.setBrush(preview_color)
                 painter.drawEllipse(QtCore.QPointF(tx, ty), 4.5, 4.5)
+            elif isinstance(elem, MeasurementElement):
+                cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                if cur_d is not None:
+                    ref_d, study_d, bar_d = elem.ref, elem.study, elem.bar_pos
+                    if rk == "move_bar":
+                        bar_d = cur_d[0] if elem.orientation == "vertical" else cur_d[1]
+                    elif rk == "move_ref":
+                        ref_d = cur_d
+                    elif rk == "move_study":
+                        study_d = cur_d
+                    self._draw_measurement_preview(
+                        painter,
+                        ax,
+                        elem.orientation,
+                        ref_d,
+                        study_d,
+                        bar_d,
+                        canvas_h,
+                        dpr,
+                        preview_color,
+                        is_dark,
+                        decimals=elem.decimals,
+                        pct_decimals=elem.pct_decimals,
+                        display_mode=elem.display_mode,
+                        label_text=elem.label_text,
+                    )
             elif isinstance(elem, PolylineElement) and rk == "redraw" and self._points:
                 self._draw_polyline_preview(painter, ax, self._points, (tx, ty), canvas_h, dpr, preview_color)
         elif kind == "hline":
@@ -574,6 +644,30 @@ class ToolController(QtCore.QObject):
                 painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
                 painter.setBrush(preview_color)
                 painter.drawEllipse(QtCore.QPointF(ap[0], ap[1]), 3.5, 3.5)
+        elif kind in ("measure_v", "measure_h") and self._points:
+            orientation = "vertical" if kind == "measure_v" else "horizontal"
+            if len(self._points) == 1:
+                ap = data_to_qt(ax, self._points[0][0], self._points[0][1], canvas_h, dpr)
+                if ap is not None:
+                    painter.drawLine(QtCore.QLineF(ap[0], ap[1], tx, ty))
+                    painter.setBrush(preview_color)
+                    painter.drawEllipse(QtCore.QPointF(ap[0], ap[1]), 3.5, 3.5)
+            else:
+                cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+                if cur_d is not None:
+                    bar_d = cur_d[0] if orientation == "vertical" else cur_d[1]
+                    self._draw_measurement_preview(
+                        painter,
+                        ax,
+                        orientation,
+                        self._points[0],
+                        self._points[1],
+                        bar_d,
+                        canvas_h,
+                        dpr,
+                        preview_color,
+                        is_dark,
+                    )
 
         painter.restore()
 
@@ -608,6 +702,102 @@ class ToolController(QtCore.QObject):
         painter.setBrush(color)
         for p in pts:
             painter.drawEllipse(QtCore.QPointF(p[0], p[1]), 3.0, 3.0)
+
+    @staticmethod
+    def _draw_measurement_preview(
+        painter,
+        ax,
+        orientation: str,
+        ref_d,
+        study_d,
+        bar_pos_d: float,
+        canvas_h: float,
+        dpr: float,
+        color: QtGui.QColor,
+        is_dark: bool,
+        decimals: int = 3,
+        pct_decimals: int = 2,
+        display_mode: str = "both",
+        label_text: str = "",
+    ):
+        xr, yr = ref_d
+        xs, ys = study_d
+        if orientation == "vertical":
+            b0 = data_to_qt(ax, bar_pos_d, yr, canvas_h, dpr)
+            b1 = data_to_qt(ax, bar_pos_d, ys, canvas_h, dpr)
+            w_ref = data_to_qt(ax, xr, yr, canvas_h, dpr)
+            w_std = data_to_qt(ax, xs, ys, canvas_h, dpr)
+            mid_d = (bar_pos_d, scale_midpoint(ax, yr, ys, is_x=False))
+            r_val, s_val = yr, ys
+        else:
+            b0 = data_to_qt(ax, xr, bar_pos_d, canvas_h, dpr)
+            b1 = data_to_qt(ax, xs, bar_pos_d, canvas_h, dpr)
+            w_ref = data_to_qt(ax, xr, yr, canvas_h, dpr)
+            w_std = data_to_qt(ax, xs, ys, canvas_h, dpr)
+            mid_d = (scale_midpoint(ax, xr, xs, is_x=True), bar_pos_d)
+            r_val, s_val = xr, xs
+        if b0 is None or b1 is None or w_ref is None or w_std is None:
+            return
+
+        # Witness lines (dotted)
+        painter.setPen(QtGui.QPen(color, 1.0, QtCore.Qt.PenStyle.DotLine))
+        painter.drawLine(QtCore.QLineF(w_ref[0], w_ref[1], b0[0], b0[1]))
+        painter.drawLine(QtCore.QLineF(w_std[0], w_std[1], b1[0], b1[1]))
+
+        # Anchor dots
+        painter.setBrush(color)
+        painter.drawEllipse(QtCore.QPointF(w_ref[0], w_ref[1]), 3.0, 3.0)
+        painter.drawEllipse(QtCore.QPointF(w_std[0], w_std[1]), 3.0, 3.0)
+
+        # Dimension bar & arrowheads
+        painter.setPen(QtGui.QPen(color, 1.6, QtCore.Qt.PenStyle.DashLine))
+        painter.drawLine(QtCore.QLineF(b0[0], b0[1], b1[0], b1[1]))
+        dx = b1[0] - b0[0]
+        dy = b1[1] - b0[1]
+        length = (dx * dx + dy * dy) ** 0.5
+        if length >= 12.0:
+            ux, uy = dx / length, dy / length
+            ah, aw = 6.0, 3.5
+            painter.setPen(QtGui.QPen(color, 1.4))
+            for tip, sign in ((b0, 1.0), (b1, -1.0)):
+                bx = tip[0] + sign * ux * ah
+                by = tip[1] + sign * uy * ah
+                painter.drawLine(QtCore.QLineF(tip[0], tip[1], bx - uy * aw, by + ux * aw))
+                painter.drawLine(QtCore.QLineF(tip[0], tip[1], bx + uy * aw, by - ux * aw))
+
+        # Live two-line readout pill
+        mid_qt = data_to_qt(ax, mid_d[0], mid_d[1], canvas_h, dpr)
+        if mid_qt is None:
+            return
+        text = format_measurement_text(
+            orientation,
+            r_val,
+            s_val,
+            decimals=decimals,
+            pct_decimals=pct_decimals,
+            display_mode=display_mode,
+            label_text=label_text,
+        )
+        font = QtGui.QFont()
+        font.setPointSize(8)
+        painter.setFont(font)
+        fm = QtGui.QFontMetrics(font)
+        rect = fm.boundingRect(
+            QtCore.QRect(0, 0, 220, 80),
+            QtCore.Qt.AlignmentFlag.AlignCenter,
+            text,
+        )
+        pill = QtCore.QRectF(
+            mid_qt[0] - rect.width() / 2.0 - 7.0,
+            mid_qt[1] - rect.height() / 2.0 - 4.0,
+            rect.width() + 14.0,
+            rect.height() + 8.0,
+        )
+        bg = QtGui.QColor(15, 23, 42, 225) if is_dark else QtGui.QColor(255, 255, 255, 235)
+        painter.setBrush(bg)
+        painter.setPen(QtGui.QPen(color, 1.0))
+        painter.drawRoundedRect(pill, 4.0, 4.0)
+        painter.drawText(pill, QtCore.Qt.AlignmentFlag.AlignCenter, text)
 
     def release(self):
         self.cancel()

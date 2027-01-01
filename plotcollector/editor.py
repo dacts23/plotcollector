@@ -1,6 +1,12 @@
 from matplotlib.backends.qt_compat import QtGui, QtWidgets
 
-from .elements import ARROWSTYLES, LINESTYLES, MARKERS, MarkupElement
+from .elements import (
+    ARROWSTYLES,
+    LINESTYLES,
+    MARKERS,
+    MEASURE_DISPLAY_MODES,
+    MarkupElement,
+)
 from .spatial import color_luminance
 
 
@@ -29,10 +35,34 @@ class ElementEditorDialog(QtWidgets.QDialog):
             self._text_edit = edit
         elif hasattr(element, "label_text"):
             edit = QtWidgets.QLineEdit(element.label_text)
-            edit.setPlaceholderText("Blank = auto numeric label")
+            if element.kind in ("measure_v", "measure_h"):
+                edit.setPlaceholderText("Blank = auto, or use {delta}, {pct}, {ref}, {study}")
+            else:
+                edit.setPlaceholderText("Blank = auto numeric label")
             edit.textChanged.connect(lambda v: self._set("label_text", v))
             form.addRow("Label text", edit)
             self._text_edit = edit
+
+        # Measurement display mode (both / delta / pct)
+        if hasattr(element, "display_mode"):
+            combo = QtWidgets.QComboBox()
+            for key, label in MEASURE_DISPLAY_MODES:
+                combo.addItem(label, key)
+            cur_idx = next(
+                (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
+                0,
+            )
+            combo.setCurrentIndex(cur_idx)
+            combo.currentIndexChanged.connect(
+                lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
+            )
+            form.addRow("Display", combo)
+            self._display_combo = combo
+            if hasattr(self, "_text_edit"):
+                self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
+                self._text_edit.textChanged.connect(
+                    lambda t, c=combo: c.setEnabled(not bool(t.strip()))
+                )
 
         # Show label / coords toggle
         if hasattr(element, "show_label"):
@@ -52,8 +82,16 @@ class ElementEditorDialog(QtWidgets.QDialog):
             spin.setRange(0, 10)
             spin.setValue(int(element.decimals))
             spin.valueChanged.connect(lambda v: self._set("decimals", int(v)))
-            form.addRow("Decimal places", spin)
+            lbl = "Delta decimals" if hasattr(element, "pct_decimals") else "Decimal places"
+            form.addRow(lbl, spin)
             self._decimals_spin = spin
+        if hasattr(element, "pct_decimals"):
+            spin = QtWidgets.QSpinBox()
+            spin.setRange(0, 10)
+            spin.setValue(int(element.pct_decimals))
+            spin.valueChanged.connect(lambda v: self._set("pct_decimals", int(v)))
+            form.addRow("Percent decimals", spin)
+            self._pct_decimals_spin = spin
 
         # Exact numeric coordinate fields
         if element.kind == "hline":
@@ -84,6 +122,42 @@ class ElementEditorDialog(QtWidgets.QDialog):
                     6,
                     0.1,
                     lambda v: self._set("anchor", (element.anchor[0], v)),
+                ),
+            )
+
+        elif element.kind in ("measure_v", "measure_h"):
+            form.addRow(
+                "Ref X",
+                self._make_double_spin(
+                    element.ref[0], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (v, element.ref[1]))
+                ),
+            )
+            form.addRow(
+                "Ref Y",
+                self._make_double_spin(
+                    element.ref[1], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (element.ref[0], v))
+                ),
+            )
+            form.addRow(
+                "Study X",
+                self._make_double_spin(
+                    element.study[0],
+                    -1e12,
+                    1e12,
+                    6,
+                    0.1,
+                    lambda v: self._set("study", (v, element.study[1])),
+                ),
+            )
+            form.addRow(
+                "Study Y",
+                self._make_double_spin(
+                    element.study[1],
+                    -1e12,
+                    1e12,
+                    6,
+                    0.1,
+                    lambda v: self._set("study", (element.study[0], v)),
                 ),
             )
 
