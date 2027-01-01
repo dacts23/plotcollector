@@ -11,7 +11,7 @@ from matplotlib.backends.qt_compat import QtCore, QtGui
 from matplotlib.text import Text
 from matplotlib.transforms import IdentityTransform
 
-from .spatial import ScaleTransform, plot_is_dark, scale_to_data
+from .spatial import ScaleTransform, axis_scale_transform, plot_is_dark, scale_to_data
 
 LINESTYLES = ("-", "--", ":", "-.")
 MARKERS = ("o", "s", "^", "D", "x", "+", ".", "None")
@@ -40,14 +40,9 @@ def scale_midpoint(ax, a: float, b: float, is_x: bool) -> float:
     if scale == "linear":
         return 0.5 * (a + b)
     try:
-        if is_x:
-            pts = ax.transScale.transform([[a, 1.0], [b, 1.0]])
-            mid = 0.5 * (float(pts[0, 0]) + float(pts[1, 0]))
-            res = float(ax.transScale.inverted().transform([[mid, pts[0, 1]]])[0, 0])
-        else:
-            pts = ax.transScale.transform([[1.0, a], [1.0, b]])
-            mid = 0.5 * (float(pts[0, 1]) + float(pts[1, 1]))
-            res = float(ax.transScale.inverted().transform([[pts[0, 0], mid]])[0, 1])
+        pts = axis_scale_transform(ax, is_x, [a, b])
+        mid = 0.5 * (float(pts[0]) + float(pts[1]))
+        res = float(axis_scale_transform(ax, is_x, mid, inverse=True))
         if math.isfinite(res):
             return res
     except Exception:

@@ -1566,12 +1566,16 @@ class _Viewer(QtWidgets.QMainWindow):
             ctrl.cancel()
         canvas.flush_resize()
         buf = io.BytesIO()
-        canvas.figure.savefig(
-            buf,
-            format="png",
-            dpi=canvas.figure.dpi,
-            facecolor=canvas.figure.get_facecolor(),
-        )
+        try:
+            canvas.figure.savefig(
+                buf,
+                format="png",
+                dpi=canvas.figure.dpi,
+                facecolor=canvas.figure.get_facecolor(),
+            )
+        except Exception:
+            self._coord_lbl.setText("Copy failed")
+            return
         img = QtGui.QImage.fromData(buf.getvalue(), "PNG")
         if not img.isNull():
             QtWidgets.QApplication.clipboard().setImage(img)
@@ -1759,7 +1763,7 @@ class _Viewer(QtWidgets.QMainWindow):
             key = event.key()
             if (
                 not self._search_input.hasFocus()
-                and controller.mode != "reposition"
+                and controller.mode in (None, "inspect", "edit")
                 and event.matches(QtGui.QKeySequence.StandardKey.Undo)
                 and controller.store.can_undo
             ):
@@ -1800,6 +1804,10 @@ class _Viewer(QtWidgets.QMainWindow):
                 )
             ):
                 if key == QtCore.Qt.Key.Key_Space and not controller.can_toggle_axis_lock():
+                    return super().eventFilter(watched, event)
+                if key in (QtCore.Qt.Key.Key_Tab, QtCore.Qt.Key.Key_Backtab) and not overlay.show_crosshair:
+                    return super().eventFilter(watched, event)
+                if key in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace) and controller.mode != "edit":
                     return super().eventFilter(watched, event)
                 if etype == QtCore.QEvent.Type.ShortcutOverride:
                     event.accept()

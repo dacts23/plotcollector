@@ -407,6 +407,109 @@ def _is_true_endpoint(idx, sx: float, sy: float) -> bool:
     )
 
 
+def _find_best_intersection(
+    line_groups: list[_LineGroup],
+    cx: float,
+    cy: float,
+    int_cap_r: float,
+    prev_is_int: bool,
+    prev_snap: SnapResult | None,
+    markup_bias: float,
+    z: float,
+) -> SnapResult | None:
+    best_int = None
+    best_eff_int = float("inf")
+    prev_pair = (
+        frozenset((id(prev_snap.artist), id(prev_snap.second_artist)))
+        if prev_is_int and prev_snap.second_artist is not None
+        else None
+    )
+    max_bias = markup_bias + ((HYSTERESIS_DEADBAND_PX / z) if prev_is_int else 0.0)
+    cur_int_r = int_cap_r
+    num_groups = len(line_groups)
+
+    def _consider(hit, ga, second_artist, pair_is_markup: bool):
+        nonlocal best_int, best_eff_int, cur_int_r
+        if hit is None:
+            return
+        bias = markup_bias if pair_is_markup else 0.0
+        if prev_pair is not None and frozenset((id(ga.artist), id(second_artist))) == prev_pair:
+            bias += HYSTERESIS_DEADBAND_PX / z
+        eff = hit[0] - bias
+        if eff < best_eff_int:
+            best_eff_int = eff
+            best_int = (*hit, ga, second_artist, pair_is_markup)
+            cur_int_r = min(int_cap_r, hit[0] + max_bias)
+
+    for i in range(num_groups):
+        ga = line_groups[i]
+        # Self-intersections for a crossing polyline (skip monotonic & 1-segment lines)
+        if not ga.is_monotonic and len(ga.qx0) >= 2:
+            _consider(
+                _group_intersections(ga, ga, cx, cy, cur_int_r, same_line=True),
+                ga,
+                ga.artist,
+                ga.is_markup,
+            )
+        for j in range(i + 1, num_groups):
+            gb = line_groups[j]
+            _consider(
+                _group_intersections(ga, gb, cx, cy, cur_int_r, same_line=False),
+                ga,
+                gb.artist,
+                ga.is_markup or gb.is_markup,
+            )
+
+    if best_int is None:
+        return None
+    b_dist, b_ix, b_iy, seg_i, t_a, ga, second_artist, pair_is_markup = best_int
+    t_clamped = max(0.0, min(1.0, t_a))
+    sx = float(ga.sx0[seg_i] + t_clamped * (ga.sx1[seg_i] - ga.sx0[seg_i]))
+    sy = float(ga.sy0[seg_i] + t_clamped * (ga.sy1[seg_i] - ga.sy0[seg_i]))
+    xd, yd = _scale_to_data(ga.ax, sx, sy)
+    return SnapResult(
+        kind="intersection",
+        x_qt=b_ix,
+        y_qt=b_iy,
+        x_data=xd,
+        y_data=yd,
+        axes=ga.ax,
+        distance_px=b_dist,
+        artist=ga.artist,
+        second_artist=second_artist,
+        is_markup=pair_is_markup,
+    )
+
+
+def _find_scatter_snap(
+    axes_transforms: list[tuple[object, ScaleTransform]],
+    cx: float,
+    cy: float,
+    r_scatter: float,
+    spatial_cache,
+    best_scatter: SnapResult | None,
+) -> SnapResult | None:
+    for ax, st in axes_transforms:
+        sc_xmin, sc_ymin, sc_xmax, sc_ymax = st.qt_box_to_scale(
+            cx - r_scatter, cy - r_scatter, cx + r_scatter, cy + r_scatter
+        )
+        for col in ax.collections:
+            if not col.get_visible():
+                continue
+            if not isinstance(col, PathCollection) or col.get_offset_transform() != ax.transData:
+                continue
+            idx, pending = spatial_cache.get_scatter_index(ax, col)
+            if pending or idx is None:
+                continue
+            px, py, _orig = idx.query_points(sc_xmin, sc_ymin, sc_xmax, sc_ymax)
+            if len(px):
+                qx, qy = st.scale_to_qt(px, py)
+                best_scatter = _eval_scatter_candidates(
+                    best_scatter, ax, col, px, py, qx, qy, cx, cy, r_scatter
+                )
+    return best_scatter
+
+
 def find_snap(
     figure,
     cx: float,
@@ -467,12 +570,13 @@ def find_snap(
 
     def _eval_line_markers(ax, line, idx, st, is_markup: bool, allow_line_vertex: bool = False):
         nonlocal best_datum, best_scatter, best_vertex
-        vx, vy = idx.query_vertices(
-            dxmin if is_markup else sc_xmin,
-            dymin if is_markup else sc_ymin,
-            dxmax if is_markup else sc_xmax,
-            dymax if is_markup else sc_ymax,
-        )
+        if is_markup:
+            qbox = (dxmin, dymin, dxmax, dymax)
+        elif want_scatter:
+            qbox = (sc_xmin, sc_ymin, sc_xmax, sc_ymax)
+        else:
+            qbox = (vxmin, vymin, vxmax, vymax)
+        vx, vy = idx.query_vertices(*qbox)
         if not len(vx):
             return
         qx, qy = st.scale_to_qt(vx, vy)
@@ -526,6 +630,9 @@ def find_snap(
         )
         sc_xmin, sc_ymin, sc_xmax, sc_ymax = st.qt_box_to_scale(
             cx - r_scatter, cy - r_scatter, cx + r_scatter, cy + r_scatter
+        )
+        vxmin, vymin, vxmax, vymax = st.qt_box_to_scale(
+            cx - r_vert, cy - r_vert, cx + r_vert, cy + r_vert
         )
 
         for line in ax.get_lines():
@@ -684,59 +791,11 @@ def find_snap(
 
     # T1: Intersections ALWAYS evaluated before 1M scatter pass and short-circuit immediately on hit.
     if want_line and line_groups:
-        best_int = None
-        best_eff_int = float("inf")
-        prev_pair = (
-            frozenset((id(prev_snap.artist), id(prev_snap.second_artist)))
-            if prev_is_int and prev_snap.second_artist is not None
-            else None
+        hit_int = _find_best_intersection(
+            line_groups, cx, cy, int_cap_r, prev_is_int, prev_snap, markup_bias, z
         )
-        max_bias = markup_bias + ((HYSTERESIS_DEADBAND_PX / z) if prev_is_int else 0.0)
-        cur_int_r = int_cap_r
-        num_groups = len(line_groups)
-
-        def _consider_int(hit, ga, second_artist, pair_is_markup: bool):
-            nonlocal best_int, best_eff_int, cur_int_r
-            if hit is None:
-                return
-            bias = markup_bias if pair_is_markup else 0.0
-            if prev_pair is not None and frozenset((id(ga.artist), id(second_artist))) == prev_pair:
-                bias += HYSTERESIS_DEADBAND_PX / z
-            eff = hit[0] - bias
-            if eff < best_eff_int:
-                best_eff_int = eff
-                best_int = (*hit, ga, second_artist, pair_is_markup)
-                cur_int_r = min(int_cap_r, hit[0] + max_bias)
-
-        for i in range(num_groups):
-            ga = line_groups[i]
-            # Self-intersections for a crossing polyline (skip monotonic & 1-segment lines)
-            if not ga.is_monotonic and len(ga.qx0) >= 2:
-                hit = _group_intersections(ga, ga, cx, cy, cur_int_r, same_line=True)
-                _consider_int(hit, ga, ga.artist, ga.is_markup)
-            for j in range(i + 1, num_groups):
-                gb = line_groups[j]
-                hit = _group_intersections(ga, gb, cx, cy, cur_int_r, same_line=False)
-                _consider_int(hit, ga, gb.artist, ga.is_markup or gb.is_markup)
-
-        if best_int is not None:
-            b_dist, b_ix, b_iy, seg_i, t_a, ga, second_artist, pair_is_markup = best_int
-            t_clamped = max(0.0, min(1.0, t_a))
-            sx = float(ga.sx0[seg_i] + t_clamped * (ga.sx1[seg_i] - ga.sx0[seg_i]))
-            sy = float(ga.sy0[seg_i] + t_clamped * (ga.sy1[seg_i] - ga.sy0[seg_i]))
-            xd, yd = _scale_to_data(ga.ax, sx, sy)
-            return SnapResult(
-                kind="intersection",
-                x_qt=b_ix,
-                y_qt=b_iy,
-                x_data=xd,
-                y_data=yd,
-                axes=ga.ax,
-                distance_px=b_dist,
-                artist=ga.artist,
-                second_artist=second_artist,
-                is_markup=pair_is_markup,
-            )
+        if hit_int is not None:
+            return hit_int
 
     # T2: User construction datums (short-circuit before 1M scatter pass)
     if best_datum is not None:
@@ -748,24 +807,9 @@ def find_snap(
 
     # T4: Scatter collections queried only when T1-T3 missed, using the tighter r_scatter box
     if want_scatter:
-        for ax, st in axes_transforms:
-            sc_xmin, sc_ymin, sc_xmax, sc_ymax = st.qt_box_to_scale(
-                cx - r_scatter, cy - r_scatter, cx + r_scatter, cy + r_scatter
-            )
-            for col in ax.collections:
-                if not col.get_visible():
-                    continue
-                if not isinstance(col, PathCollection) or col.get_offset_transform() != ax.transData:
-                    continue
-                idx, pending = spatial_cache.get_scatter_index(ax, col)
-                if pending or idx is None:
-                    continue
-                px, py, _orig = idx.query_points(sc_xmin, sc_ymin, sc_xmax, sc_ymax)
-                if len(px):
-                    qx, qy = st.scale_to_qt(px, py)
-                    best_scatter = _eval_scatter_candidates(
-                        best_scatter, ax, col, px, py, qx, qy, cx, cy, r_scatter
-                    )
+        best_scatter = _find_scatter_snap(
+            axes_transforms, cx, cy, r_scatter, spatial_cache, best_scatter
+        )
 
     # T4 vs T5: direct-hit core wins strictly; outside core, slight scatter bias keeps curves glideable
     if best_scatter is not None and best_line is not None:

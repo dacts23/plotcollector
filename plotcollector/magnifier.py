@@ -12,6 +12,7 @@ from .spatial import (
     NO_LINE_STYLES,
     NO_MARKERS,
     ScaleTransform,
+    axis_scale_transform,
     axes_at_point,
     dynamic_line_qt_points,
     extract_artist_rgba,
@@ -296,46 +297,29 @@ class MagnifierOverlay(QtCore.QObject):
         grid_color = QtGui.QColor(255, 255, 255, 42) if is_dark else QtGui.QColor(15, 23, 42, 32)
         painter.save()
         painter.setPen(QtGui.QPen(grid_color, 1.0))
+        def _draw_axis_grid(is_x: bool):
+            raw_ticks = ax.get_xticks() if is_x else ax.get_yticks()
+            ticks = np.asarray(raw_ticks, dtype=np.float64)
+            ticks = ticks[np.isfinite(ticks)]
+            if not len(ticks):
+                return
+            ticks = axis_scale_transform(ax, is_x, ticks)
+            ticks = ticks[np.isfinite(ticks)]
+            if not len(ticks):
+                return
+            if is_x:
+                coords = cx + ((st.sx * ticks + st.bx) - cx) * zoom
+                lines = [QtCore.QLineF(float(x), my0, float(x), my1) for x in coords if mx0 <= x <= mx1]
+            else:
+                coords = cy + ((st.sy * ticks + st.by) - cy) * zoom
+                lines = [QtCore.QLineF(mx0, float(y), mx1, float(y)) for y in coords if my0 <= y <= my1]
+            if lines:
+                painter.drawLines(lines)
+
         if x_grid:
-            ticks = np.asarray(ax.get_xticks(), dtype=np.float64)
-            ticks = ticks[np.isfinite(ticks)]
-            if len(ticks):
-                if ax.get_xscale() != "linear":
-                    zeros = np.zeros_like(ticks)
-                    ticks = np.asarray(
-                        ax.transScale.transform(np.column_stack((ticks, zeros))),
-                        dtype=np.float64,
-                    )[:, 0]
-                    ticks = ticks[np.isfinite(ticks)]
-                tx_qt = st.sx * ticks + st.bx
-                tx_m = cx + (tx_qt - cx) * zoom
-                lines = [
-                    QtCore.QLineF(float(x), my0, float(x), my1)
-                    for x in tx_m
-                    if mx0 <= x <= mx1
-                ]
-                if lines:
-                    painter.drawLines(lines)
+            _draw_axis_grid(True)
         if y_grid:
-            ticks = np.asarray(ax.get_yticks(), dtype=np.float64)
-            ticks = ticks[np.isfinite(ticks)]
-            if len(ticks):
-                if ax.get_yscale() != "linear":
-                    zeros = np.zeros_like(ticks)
-                    ticks = np.asarray(
-                        ax.transScale.transform(np.column_stack((zeros, ticks))),
-                        dtype=np.float64,
-                    )[:, 1]
-                    ticks = ticks[np.isfinite(ticks)]
-                ty_qt = st.sy * ticks + st.by
-                ty_m = cy + (ty_qt - cy) * zoom
-                lines = [
-                    QtCore.QLineF(mx0, float(y), mx1, float(y))
-                    for y in ty_m
-                    if my0 <= y <= my1
-                ]
-                if lines:
-                    painter.drawLines(lines)
+            _draw_axis_grid(False)
         painter.restore()
 
     def _draw_dynamic_line(
@@ -392,7 +376,7 @@ class MagnifierOverlay(QtCore.QObject):
             if n_seg:
                 if n_seg > VECTOR_DRAW_LIMIT:
                     step = max(1, n_seg // VECTOR_DRAW_LIMIT)
-                    if idx.mode in ("monotonic_asc", "monotonic_desc") and np.all(idx.valid_seg):
+                    if idx.mode in ("monotonic_asc", "monotonic_desc") and idx.all_valid:
                         px = np.concatenate((x0[::step], x1[-1:]))
                         py = np.concatenate((y0[::step], y1[-1:]))
                         x0, y0, x1, y1 = px[:-1], py[:-1], px[1:], py[1:]
@@ -580,6 +564,8 @@ class MagnifierOverlay(QtCore.QObject):
 
             if not non_vec and not any_pending:
                 ax_bg = _rgba_tuple_to_qcolor(extract_artist_rgba(ax.get_facecolor()))
+                if ax_bg.alpha() < 255:
+                    painter.fillRect(ax_rect, fig_bg_color)
                 painter.fillRect(ax_rect, ax_bg)
                 self._draw_grid(painter, ax, st, cx, cy, zoom, mx0, my0, mx1, my1, is_dark)
 

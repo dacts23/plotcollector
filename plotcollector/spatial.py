@@ -33,6 +33,18 @@ def qt_pen_style(linestyle) -> QtCore.Qt.PenStyle:
     return QtCore.Qt.PenStyle.SolidLine
 
 
+def axis_scale_transform(ax, is_x: bool, values, inverse: bool = False):
+    scale_name = ax.get_xscale() if is_x else ax.get_yscale()
+    arr = np.asarray(values, dtype=np.float64)
+    if scale_name == "linear":
+        return arr
+    axis = ax.xaxis if is_x else ax.yaxis
+    tr = axis._scale.get_transform()
+    if inverse:
+        tr = tr.inverted()
+    return np.asarray(tr.transform(arr), dtype=np.float64)
+
+
 def scale_to_data(ax, sx: float, sy: float) -> tuple[float, float]:
     if ax.get_xscale() == "linear" and ax.get_yscale() == "linear":
         return float(sx), float(sy)
@@ -242,6 +254,7 @@ class LineIndex:
         self.x = x
         self.y = y
         self.valid_seg = valid_seg
+        self.all_valid = bool(np.all(valid_seg))
         self.bxmin = bxmin
         self.bxmax = bxmax
         self.bymin = bymin

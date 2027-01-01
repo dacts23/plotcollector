@@ -747,3 +747,52 @@ def test_spatial_cache_async_nonlinear_transforms_on_main_thread(monkeypatch):
         assert all(tid == main_tid for tid in transform_tids)
     finally:
         cache.release()
+
+
+def test_magnifier_grid_draws_with_logit_other_axis(qapp):
+    from plotcollector.spatial import ScaleTransform
+
+    fig, ax = plt.subplots(figsize=(5, 4), dpi=100)
+    ax.plot([1, 10, 100], [0.2, 0.5, 0.8])
+    ax.set_xscale("log")
+    ax.set_yscale("logit")
+    ax.grid(True)
+    fig.canvas.draw()
+    plt.close(fig)
+
+    img = QtGui.QImage(500, 400, QtGui.QImage.Format.Format_RGBA8888)
+    drawn = []
+
+    class _SpyPainter(QtGui.QPainter):
+        def drawLines(self, lines):
+            drawn.extend(lines)
+
+    st = ScaleTransform.from_axes(ax, 400.0, 1.0)
+    assert st is not None
+    overlay = MagnifierOverlay(None)
+    painter = _SpyPainter(img)
+    overlay._draw_grid(painter, ax, st, 250.0, 200.0, 2.0, 0.0, 0.0, 500.0, 400.0, is_dark=False)
+    painter.end()
+    assert any(abs(line.x1() - line.x2()) < 1e-6 for line in drawn)
+    overlay.release()
+
+
+def test_magnifier_transparent_axes_fills_figure_background(qapp):
+    fig, ax = plt.subplots(figsize=(5, 4), dpi=100, facecolor="#112233")
+    ax.set_facecolor("none")
+    ax.plot([0, 1], [0, 1])
+    fig.canvas.draw()
+    plt.close(fig)
+
+    img = QtGui.QImage(500, 400, QtGui.QImage.Format.Format_RGBA8888)
+    img.fill(QtGui.QColor("#FF00FF"))
+    overlay = MagnifierOverlay(None)
+    overlay.radius = 40
+    overlay.activate(QtCore.QPointF(250.0, 200.0))
+    painter = QtGui.QPainter(img)
+    overlay.paint(painter, img, fig, QtCore.QSize(500, 400), 1.0)
+    painter.end()
+    # Inside lens away from line and zoom pill: should be figure background #112233, not magenta #FF00FF
+    sample = img.pixelColor(230, 190)
+    assert (sample.red(), sample.green(), sample.blue()) == (0x11, 0x22, 0x33)
+    overlay.release()

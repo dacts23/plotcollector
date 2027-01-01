@@ -1423,3 +1423,197 @@ def test_context_menu_schedules_delete_later(qapp, monkeypatch):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_edit_mode_does_not_swallow_tab_or_mutate_snap_mode(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl, overlay = canvas.tool_controller, canvas.tool_overlay
+    ctrl.start_tool("edit")
+    assert overlay.snap_mode == "ALL"
+
+    ev = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress,
+        QtCore.Qt.Key.Key_Tab,
+        QtCore.Qt.KeyboardModifier.NoModifier,
+    )
+    handled = viewer.eventFilter(canvas, ev)
+    assert handled is False
+    assert overlay.snap_mode == "ALL"
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_ctrl_z_ignored_while_drawing_polyline(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    hl = HLineElement(ax, y=2.0)
+    hl.apply()
+    ctrl.store.add(hl)
+
+    ctrl.start_tool("polyline")
+    ctrl.on_left_click(QtCore.QPointF(*data_to_qt(ax, 1.0, 1.0, float(canvas.height()), float(canvas.device_pixel_ratio))))
+    ev = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress,
+        QtCore.Qt.Key.Key_Z,
+        QtCore.Qt.KeyboardModifier.ControlModifier,
+    )
+    handled = viewer.eventFilter(canvas, ev)
+    assert handled is False
+    assert hl in ctrl.store.elements
+
+    ctrl.cancel()
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_editor_coordinate_inputs_preserve_extreme_precision(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    tiny = 1.23456789e-7
+    hl = HLineElement(ax, y=tiny)
+    hl.apply()
+    dlg = ElementEditorDialog(hl, parent=canvas)
+    edit = next(w for w in dlg.findChildren(QtWidgets.QLineEdit) if w.text() == repr(tiny))
+    edit.setText("2e-9")
+    edit.textEdited.emit("2e-9")
+    assert hl.y == pytest.approx(2e-9)
+    edit.setText("1e15")
+    edit.textEdited.emit("1e15")
+    assert hl.y == pytest.approx(1e15)
+    dlg.reject()
+    assert hl.y == tiny
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_delete_vertex_tooltip_matches_enabled_state(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    pl2 = PolylineElement(ax, [(0.0, 0.0), (1.0, 1.0)])
+    pl2.apply()
+    dlg2 = ElementEditorDialog(pl2, parent=canvas)
+    btn2 = next(b for b in dlg2.findChildren(QtWidgets.QPushButton) if b.text() == "Delete Vertex")
+    assert not btn2.isEnabled()
+    assert btn2.toolTip() == "Polyline needs at least 2 vertices"
+    dlg2.reject()
+
+    pl3 = PolylineElement(ax, [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)])
+    pl3.apply()
+    dlg3 = ElementEditorDialog(pl3, parent=canvas)
+    btn3 = next(b for b in dlg3.findChildren(QtWidgets.QPushButton) if b.text() == "Delete Vertex")
+    assert btn3.isEnabled()
+    assert btn3.toolTip() == ""
+    dlg3.reject()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_copy_figure_handles_savefig_error(qapp, monkeypatch):
+    viewer, canvas, _ax = _make_viewer(qapp)
+    monkeypatch.setattr(
+        canvas.figure,
+        "savefig",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("render boom")),
+    )
+    viewer._copy_figure_to_clipboard()
+    assert viewer._coord_lbl.text() == "Copy failed"
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_move_vertex_invalid_resolve_stays_active_and_not_stuck_dimmed(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    p1 = data_to_qt(ax, 1.0, 1.0, ch, dpr)
+
+    ctrl.start_reposition(pl, "move_vertex")
+    ctrl.on_left_click(QtCore.QPointF(*p1))
+    monkeypatch.setattr(ctrl, "resolve_point", lambda *_a, **_kw: None)
+    ctrl.on_left_click(QtCore.QPointF(*p1))
+    assert ctrl.mode == "reposition"
+    ctrl.cancel()
+    assert pl.artists[0].get_alpha() == pytest.approx(1.0)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_delete_after_live_edit_restores_original_on_undo(qapp, monkeypatch):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    hl = HLineElement(ax, 2.0, color="#ff0000")
+    hl.apply()
+    ctrl.store.add(hl)
+
+    def _fake_exec(self):
+        self._set("y", 9.0)
+        self._set("color", "#00ff00")
+        self.action = "delete"
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ElementEditorDialog, "exec", _fake_exec)
+    ctrl.open_editor(hl)
+    assert hl not in ctrl.store.elements
+    assert ctrl.store.undo() is True
+    assert hl in ctrl.store.elements
+    assert hl.y == pytest.approx(2.0)
+    assert hl.color == "#ff0000"
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polyline_paste_keeps_nan_and_inf_as_invalid_rows(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    pl = PolylineElement(ax, [(0.0, 0.0), (1.0, 1.0)])
+    pl.apply()
+    dlg = PolylinePointsDialog(pl, parent=canvas)
+    dlg.paste_text("nan\tinf\n2.0\t3.0\n4.0\t5.0")
+    assert dlg.table.rowCount() == 3
+    assert dlg.table.item(0, 0).text() == "nan"
+    assert "ignored 1" in dlg._status_lbl.text()
+    assert pl.points == [(2.0, 3.0), (4.0, 5.0)]
+    dlg.reject()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_redraw_context_menu_and_undo_guard_mid_placement(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    pl = PolylineElement(ax, [(0.0, 0.0), (1.0, 1.0)])
+    pl.apply()
+    ctrl.store.add(pl)
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    p0 = data_to_qt(ax, 0.0, 0.0, ch, dpr)
+    p1 = data_to_qt(ax, 1.0, 0.5, ch, dpr)
+
+    # Context menu offers Finish/Cancel during polyline redraw
+    ctrl.start_reposition(pl, "redraw")
+    ctrl.on_left_click(QtCore.QPointF(*p0))
+    ctrl.on_left_click(QtCore.QPointF(*p1))
+    menu = ctrl.build_context_menu(QtCore.QPointF(*p1), parent=canvas)
+    labels = [a.text() for a in menu.actions() if a.text()]
+    assert "Finish" in labels and "Cancel" in labels
+    menu.deleteLater()
+    ctrl.cancel()
+
+    # Ctrl+Z is ignored mid-placement for measure_v
+    ctrl.start_tool("measure_v")
+    ctrl.on_left_click(QtCore.QPointF(*p0))
+    ev = QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Z, QtCore.Qt.KeyboardModifier.ControlModifier
+    )
+    assert viewer.eventFilter(canvas, ev) is False
+    assert pl in ctrl.store.elements
+    ctrl.cancel()
+
+    viewer.close()
+    qapp.processEvents()

@@ -543,3 +543,141 @@ def test_intersection_tether_uses_constrained_pos(qapp):
 
     viewer.close()
     qapp.processEvents()
+
+
+def test_axis_lock_drops_off_line_scatter_snap(qapp):
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.scatter([0.5], [1.0])
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 2.0)
+    plt.close(fig)
+    viewer = pc._Viewer([fig])
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.resize(600, 400)
+    canvas.draw()
+    qapp.processEvents()
+
+    ctrl, overlay = canvas.tool_controller, canvas.tool_overlay
+    ctrl.start_tool("measure_v")
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    p_ref = data_to_qt(ax, 0.49, 0.0, ch, dpr)
+    p_scat = data_to_qt(ax, 0.5, 1.0, ch, dpr)
+    ctrl.on_left_click(QtCore.QPointF(*p_ref))
+    overlay.update_cursor(QtCore.QPointF(p_ref[0], p_scat[1]))
+    assert overlay.snap_result is None
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_axis_lock_intersects_steps_post_beyond_first_segment(qapp):
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot([0, 1, 2, 3], [0, 10, 0, 10], drawstyle="steps-post")
+    plt.close(fig)
+    viewer = pc._Viewer([fig])
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.resize(600, 400)
+    canvas.draw()
+    qapp.processEvents()
+
+    ctrl, overlay = canvas.tool_controller, canvas.tool_overlay
+    ctrl.start_tool("measure_v")
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    p_ref = data_to_qt(ax, 1.5, 10.0, ch, dpr)
+    ctrl.on_left_click(QtCore.QPointF(*p_ref))
+    overlay.update_cursor(QtCore.QPointF(*p_ref))
+    assert overlay.snap_result is not None
+    assert overlay.snap_result.x_data == pytest.approx(1.5, abs=1e-5)
+    assert overlay.snap_result.y_data == pytest.approx(10.0, abs=1e-5)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_scale_midpoint_and_axis_lock_with_logit_other_axis(qapp):
+    from plotcollector.elements import scale_midpoint
+
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot([1, 10, 100], [0.2, 0.5, 0.8])
+    ax.set_xscale("log")
+    ax.set_yscale("logit")
+    plt.close(fig)
+    assert scale_midpoint(ax, 1.0, 100.0, is_x=True) == pytest.approx(10.0)
+
+    viewer = pc._Viewer([fig])
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.resize(600, 400)
+    canvas.draw()
+    qapp.processEvents()
+
+    overlay = canvas.tool_overlay
+    overlay.axis_lock = (ax, "x", 10.0)
+    cx, _cy = overlay._apply_axis_lock(0.0, 0.0, float(canvas.height()), float(canvas.device_pixel_ratio))
+    expected_x, _expected_y = data_to_qt(ax, 10.0, 0.5, float(canvas.height()), float(canvas.device_pixel_ratio))
+    assert cx == pytest.approx(expected_x)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_axis_lock_log_x_large_value_and_curve_fallback(qapp):
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.plot([1.0, 1000.0, 1e4], [0.0, 5.0, 10.0])
+    ax.set_xscale("log")
+    ax.set_xlim(1.0, 1e4)
+    ax.set_ylim(0.0, 10.0)
+    plt.close(fig)
+    viewer = pc._Viewer([fig])
+    viewer.show()
+    qapp.processEvents()
+    canvas = viewer._current_page.canvas
+    canvas.resize(600, 400)
+    canvas.draw()
+    qapp.processEvents()
+
+    overlay = canvas.tool_overlay
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    p = data_to_qt(ax, 1000.0, 5.0, ch, dpr)
+    res = overlay._intersect_line_with_axis_lock(
+        ax.get_lines()[0], ax, "x", 1000.0, p[0], p[1], ch, dpr, canvas.magnifier._spatial
+    )
+    assert res is not None
+    assert res[2] == pytest.approx(1000.0)
+    assert res[3] == pytest.approx(5.0, abs=1e-4)
+
+    # Off-line scatter point near a curve crossing should fall back to the curve crossing.
+    fig2, ax2 = plt.subplots(figsize=(6, 4), dpi=100)
+    ax2.plot([1.0, 1e4], [0.0, 10.0])
+    ax2.scatter([1030.0], [7.5])
+    ax2.set_xscale("log")
+    ax2.set_xlim(1.0, 1e4)
+    ax2.set_ylim(0.0, 10.0)
+    plt.close(fig2)
+    viewer2 = pc._Viewer([fig2])
+    viewer2.show()
+    qapp.processEvents()
+    c2 = viewer2._current_page.canvas
+    c2.resize(600, 400)
+    c2.draw()
+    qapp.processEvents()
+    ov2, ctrl2 = c2.tool_overlay, c2.tool_controller
+    ch2, dpr2 = float(c2.height()), float(c2.device_pixel_ratio)
+    p_cross = data_to_qt(ax2, 1000.0, 7.5, ch2, dpr2)
+    p_ref = data_to_qt(ax2, 1000.0, 0.0, ch2, dpr2)
+    ctrl2.start_tool("measure_v")
+    ctrl2.on_left_click(QtCore.QPointF(*p_ref))
+    ov2.update_cursor(QtCore.QPointF(*p_cross))
+    assert ov2.snap_result is not None
+    assert ov2.snap_result.kind == "line"
+    assert ov2.snap_result.x_data == pytest.approx(1000.0)
+    assert ov2.snap_result.y_data == pytest.approx(7.5, abs=1e-4)
+    viewer2.close()
+
+    viewer.close()
+    qapp.processEvents()

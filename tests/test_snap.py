@@ -795,3 +795,17 @@ def test_snap_retraced_lissajous_ignores_grazing_self_crossings():
     r_cross = find_snap(fig, ix + 2.0, iy, size, 1.0, cache, mode="ALL", zoom=1.0)
     assert r_cross is not None and r_cross.kind == "intersection"
     cache.release()
+
+
+def test_line_mode_vertex_snap_uses_vertex_radius():
+    fig, ax = plt.subplots(figsize=(6, 4), dpi=100)
+    ax.set_xlim(0.0, 100.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.plot([50.0], [50.0], "o-")
+    fig.canvas.draw()
+    cache = AxesSpatialCache()
+    size = QtCore.QSize(600, 400)
+    px, py = _data_to_qt(ax, 50.0, 50.0, 400)
+    res = find_snap(fig, px + 10.5, py, size, 1.0, cache, mode="LINE", zoom=1.0)
+    assert res is not None and res.kind == "line_vertex"
+    cache.release()

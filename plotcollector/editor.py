@@ -19,7 +19,17 @@ from .spatial import color_luminance
 
 def _is_header_row(row: list[str]) -> bool:
     cells = row[:2] if len(row) >= 2 else row[:1]
-    return bool(cells) and all(c[:1].isalpha() for c in cells)
+    if not cells:
+        return False
+    for c in cells:
+        if not c[:1].isalpha():
+            return False
+        try:
+            float(c)
+            return False
+        except ValueError:
+            pass
+    return True
 
 
 def _parse_clipboard_table(text: str) -> list[list[str]]:
@@ -294,256 +304,209 @@ class ElementEditorDialog(QtWidgets.QDialog):
         root.setSpacing(8)
 
         is_measure = element.kind in ("measure_v", "measure_h")
+        label_group = self._build_label_group(element, is_measure)
+        if label_group is not None:
+            root.addWidget(label_group)
+        pos_group = self._build_position_group(element, is_measure)
+        if pos_group is not None:
+            root.addWidget(pos_group)
+        root.addWidget(self._build_appearance_group(element, is_measure))
+        root.addLayout(self._build_footer())
 
-        # --- Group 1: Label & Format ---
+    def _build_label_group(self, element: MarkupElement, is_measure: bool):
         has_label_group = any(
             hasattr(element, attr)
             for attr in ("text", "label_text", "display_mode", "show_label", "show_coords", "decimals", "pct_decimals")
         )
-        if has_label_group:
-            lbl_box = QtWidgets.QGroupBox("Label && Format")
-            lbl_lay = QtWidgets.QVBoxLayout(lbl_box)
-            lbl_lay.setContentsMargins(10, 8, 10, 8)
-            lbl_lay.setSpacing(6)
+        if not has_label_group:
+            return None
+        lbl_box = QtWidgets.QGroupBox("Label && Format")
+        lbl_lay = QtWidgets.QVBoxLayout(lbl_box)
+        lbl_lay.setContentsMargins(10, 8, 10, 8)
+        lbl_lay.setSpacing(6)
 
-            if hasattr(element, "text"):
-                edit = QtWidgets.QTextEdit()
-                edit.setAcceptRichText(False)
-                edit.setTabChangesFocus(True)
-                edit.setFixedHeight(64)
-                edit.setPlainText(element.text)
-                if element.kind == "callout":
-                    edit.setPlaceholderText("Blank = (x, y), or use {x}, {y} (multi-line supported)")
-                else:
-                    edit.setPlaceholderText("Multi-line text supported")
-                edit.textChanged.connect(lambda e=edit: self._set("text", e.toPlainText()))
-                row = QtWidgets.QHBoxLayout()
-                row.addWidget(QtWidgets.QLabel("Text"), 0, QtCore.Qt.AlignmentFlag.AlignTop)
-                row.addWidget(edit, 1)
-                lbl_lay.addLayout(row)
-                self._text_edit = edit
-            elif hasattr(element, "label_text"):
-                edit = QtWidgets.QLineEdit(element.label_text)
-                if is_measure:
-                    edit.setPlaceholderText("Blank = auto, or use {delta}, {pct}, {ref}, {study}")
-                else:
-                    edit.setPlaceholderText("Blank = auto numeric label")
-                edit.textChanged.connect(lambda v: self._set("label_text", v))
-                row = QtWidgets.QHBoxLayout()
-                row.addWidget(QtWidgets.QLabel("Label"))
-                row.addWidget(edit, 1)
-                lbl_lay.addLayout(row)
-                self._text_edit = edit
+        if hasattr(element, "text"):
+            edit = QtWidgets.QTextEdit()
+            edit.setAcceptRichText(False)
+            edit.setTabChangesFocus(True)
+            edit.setFixedHeight(64)
+            edit.setPlainText(element.text)
+            if element.kind == "callout":
+                edit.setPlaceholderText("Blank = (x, y), or use {x}, {y} (multi-line supported)")
+            else:
+                edit.setPlaceholderText("Multi-line text supported")
+            edit.textChanged.connect(lambda e=edit: self._set("text", e.toPlainText()))
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("Text"), 0, QtCore.Qt.AlignmentFlag.AlignTop)
+            row.addWidget(edit, 1)
+            lbl_lay.addLayout(row)
+            self._text_edit = edit
+        elif hasattr(element, "label_text"):
+            edit = QtWidgets.QLineEdit(element.label_text)
+            if is_measure:
+                edit.setPlaceholderText("Blank = auto, or use {delta}, {pct}, {ref}, {study}")
+            else:
+                edit.setPlaceholderText("Blank = auto numeric label")
+            edit.textChanged.connect(lambda v: self._set("label_text", v))
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("Label"))
+            row.addWidget(edit, 1)
+            lbl_lay.addLayout(row)
+            self._text_edit = edit
 
-            # Display mode + toggles row
-            if hasattr(element, "display_mode") or hasattr(element, "show_label") or hasattr(element, "show_coords"):
-                row = QtWidgets.QHBoxLayout()
-                row.setSpacing(10)
-                if hasattr(element, "display_mode"):
-                    combo = QtWidgets.QComboBox()
-                    for key, label in MEASURE_DISPLAY_MODES:
-                        combo.addItem(label, key)
-                    cur_idx = next(
-                        (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
-                        0,
+        if hasattr(element, "display_mode") or hasattr(element, "show_label") or hasattr(element, "show_coords"):
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(10)
+            if hasattr(element, "display_mode"):
+                combo = QtWidgets.QComboBox()
+                for key, label in MEASURE_DISPLAY_MODES:
+                    combo.addItem(label, key)
+                cur_idx = next(
+                    (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
+                    0,
+                )
+                combo.setCurrentIndex(cur_idx)
+                combo.currentIndexChanged.connect(
+                    lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
+                )
+                row.addWidget(QtWidgets.QLabel("Display"))
+                row.addWidget(combo, 1)
+                self._display_combo = combo
+                if hasattr(self, "_text_edit") and isinstance(self._text_edit, QtWidgets.QLineEdit):
+                    self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
+                    self._text_edit.textChanged.connect(
+                        lambda t, c=combo: c.setEnabled(not bool(t.strip()))
                     )
-                    combo.setCurrentIndex(cur_idx)
-                    combo.currentIndexChanged.connect(
-                        lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
-                    )
-                    row.addWidget(QtWidgets.QLabel("Display"))
-                    row.addWidget(combo, 1)
-                    self._display_combo = combo
-                    if hasattr(self, "_text_edit") and isinstance(self._text_edit, QtWidgets.QLineEdit):
-                        self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
-                        self._text_edit.textChanged.connect(
-                            lambda t, c=combo: c.setEnabled(not bool(t.strip()))
-                        )
-                    if hasattr(element, "box_visible"):
-                        self._add_box_controls(row, element)
-                if hasattr(element, "show_label"):
-                    chk = QtWidgets.QCheckBox("Show numeric label")
-                    chk.setChecked(element.show_label)
-                    chk.toggled.connect(lambda v: self._set("show_label", v))
-                    row.addWidget(chk)
-                if hasattr(element, "show_coords"):
-                    chk = QtWidgets.QCheckBox("Show coordinates")
-                    chk.setChecked(element.show_coords)
-                    chk.toggled.connect(lambda v: self._set("show_coords", v))
-                    row.addWidget(chk)
-                row.addStretch(1)
-                lbl_lay.addLayout(row)
+                if hasattr(element, "box_visible"):
+                    self._add_box_controls(row, element)
+            if hasattr(element, "show_label"):
+                chk = QtWidgets.QCheckBox("Show numeric label")
+                chk.setChecked(element.show_label)
+                chk.toggled.connect(lambda v: self._set("show_label", v))
+                row.addWidget(chk)
+            if hasattr(element, "show_coords"):
+                chk = QtWidgets.QCheckBox("Show coordinates")
+                chk.setChecked(element.show_coords)
+                chk.toggled.connect(lambda v: self._set("show_coords", v))
+                row.addWidget(chk)
+            row.addStretch(1)
+            lbl_lay.addLayout(row)
 
-            # Decimal places row
-            if hasattr(element, "decimals") or hasattr(element, "pct_decimals"):
-                row = QtWidgets.QHBoxLayout()
-                row.setSpacing(10)
-                if hasattr(element, "decimals"):
-                    spin = QtWidgets.QSpinBox()
-                    spin.setRange(0, 10)
-                    spin.setValue(int(element.decimals))
-                    spin.valueChanged.connect(lambda v: self._set("decimals", int(v)))
-                    lbl = "Delta dec." if hasattr(element, "pct_decimals") else "Decimals"
-                    row.addWidget(QtWidgets.QLabel(lbl))
-                    row.addWidget(spin)
-                    self._decimals_spin = spin
-                if hasattr(element, "pct_decimals"):
-                    spin = QtWidgets.QSpinBox()
-                    spin.setRange(0, 10)
-                    spin.setValue(int(element.pct_decimals))
-                    spin.valueChanged.connect(lambda v: self._set("pct_decimals", int(v)))
-                    row.addWidget(QtWidgets.QLabel("Pct dec."))
-                    row.addWidget(spin)
-                    self._pct_decimals_spin = spin
-                row.addStretch(1)
-                lbl_lay.addLayout(row)
+        if hasattr(element, "decimals") or hasattr(element, "pct_decimals"):
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(10)
+            if hasattr(element, "decimals"):
+                spin = QtWidgets.QSpinBox()
+                spin.setRange(0, 10)
+                spin.setValue(int(element.decimals))
+                spin.valueChanged.connect(lambda v: self._set("decimals", int(v)))
+                lbl = "Delta dec." if hasattr(element, "pct_decimals") else "Decimals"
+                row.addWidget(QtWidgets.QLabel(lbl))
+                row.addWidget(spin)
+                self._decimals_spin = spin
+            if hasattr(element, "pct_decimals"):
+                spin = QtWidgets.QSpinBox()
+                spin.setRange(0, 10)
+                spin.setValue(int(element.pct_decimals))
+                spin.valueChanged.connect(lambda v: self._set("pct_decimals", int(v)))
+                row.addWidget(QtWidgets.QLabel("Pct dec."))
+                row.addWidget(spin)
+                self._pct_decimals_spin = spin
+            row.addStretch(1)
+            lbl_lay.addLayout(row)
 
-            root.addWidget(lbl_box)
+        return lbl_box
 
-        # --- Group 2: Position ---
+    def _build_position_group(self, element: MarkupElement, is_measure: bool):
         rep_modes = element.reposition_modes()
         has_coords = element.kind in ("hline", "vline", "point", "callout", "measure_v", "measure_h")
-        if has_coords or rep_modes:
-            pos_box = QtWidgets.QGroupBox("Position")
-            pos_lay = QtWidgets.QVBoxLayout(pos_box)
-            pos_lay.setContentsMargins(10, 8, 10, 8)
-            pos_lay.setSpacing(6)
+        if not (has_coords or rep_modes):
+            return None
+        pos_box = QtWidgets.QGroupBox("Position")
+        pos_lay = QtWidgets.QVBoxLayout(pos_box)
+        pos_lay.setContentsMargins(10, 8, 10, 8)
+        pos_lay.setSpacing(6)
 
-            if has_coords:
-                grid = QtWidgets.QGridLayout()
-                grid.setHorizontalSpacing(8)
-                grid.setVerticalSpacing(6)
-                if element.kind == "hline":
-                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 0)
-                    grid.addWidget(
-                        self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)),
-                        0,
-                        1,
-                    )
-                    grid.setColumnStretch(1, 1)
-                elif element.kind == "vline":
-                    grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
-                    grid.addWidget(
-                        self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)),
-                        0,
-                        1,
-                    )
-                    grid.setColumnStretch(1, 1)
-                elif element.kind == "point":
-                    grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
-                    grid.addWidget(
-                        self._make_double_spin(element.x, -1e12, 1e12, 6, 0.1, lambda v: self._set("x", v)),
-                        0,
-                        1,
-                    )
-                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
-                    grid.addWidget(
-                        self._make_double_spin(element.y, -1e12, 1e12, 6, 0.1, lambda v: self._set("y", v)),
-                        0,
-                        3,
-                    )
-                    grid.setColumnStretch(1, 1)
-                    grid.setColumnStretch(3, 1)
-                elif element.kind == "callout":
-                    grid.addWidget(QtWidgets.QLabel("Anchor X"), 0, 0)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.anchor[0],
-                            -1e12,
-                            1e12,
-                            6,
-                            0.1,
-                            lambda v: self._set("anchor", (v, element.anchor[1])),
-                        ),
-                        0,
-                        1,
-                    )
-                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.anchor[1],
-                            -1e12,
-                            1e12,
-                            6,
-                            0.1,
-                            lambda v: self._set("anchor", (element.anchor[0], v)),
-                        ),
-                        0,
-                        3,
-                    )
-                    grid.setColumnStretch(1, 1)
-                    grid.setColumnStretch(3, 1)
-                elif is_measure:
-                    grid.addWidget(QtWidgets.QLabel("Reference"), 0, 0)
-                    grid.addWidget(QtWidgets.QLabel("X"), 0, 1)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.ref[0], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (v, element.ref[1]))
-                        ),
-                        0,
-                        2,
-                    )
-                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 3)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.ref[1], -1e12, 1e12, 6, 0.1, lambda v: self._set("ref", (element.ref[0], v))
-                        ),
-                        0,
-                        4,
-                    )
-                    grid.addWidget(QtWidgets.QLabel("Study"), 1, 0)
-                    grid.addWidget(QtWidgets.QLabel("X"), 1, 1)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.study[0],
-                            -1e12,
-                            1e12,
-                            6,
-                            0.1,
-                            lambda v: self._set("study", (v, element.study[1])),
-                        ),
-                        1,
-                        2,
-                    )
-                    grid.addWidget(QtWidgets.QLabel("Y"), 1, 3)
-                    grid.addWidget(
-                        self._make_double_spin(
-                            element.study[1],
-                            -1e12,
-                            1e12,
-                            6,
-                            0.1,
-                            lambda v: self._set("study", (element.study[0], v)),
-                        ),
-                        1,
-                        4,
-                    )
-                    grid.setColumnStretch(2, 1)
-                    grid.setColumnStretch(4, 1)
-                pos_lay.addLayout(grid)
+        if has_coords:
+            grid = QtWidgets.QGridLayout()
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(6)
+            if element.kind == "hline":
+                grid.addWidget(QtWidgets.QLabel("Y"), 0, 0)
+                grid.addWidget(self._make_coord_edit(element.y, lambda v: self._set("y", v)), 0, 1)
+                grid.setColumnStretch(1, 1)
+            elif element.kind == "vline":
+                grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
+                grid.addWidget(self._make_coord_edit(element.x, lambda v: self._set("x", v)), 0, 1)
+                grid.setColumnStretch(1, 1)
+            elif element.kind == "point":
+                grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
+                grid.addWidget(self._make_coord_edit(element.x, lambda v: self._set("x", v)), 0, 1)
+                grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                grid.addWidget(self._make_coord_edit(element.y, lambda v: self._set("y", v)), 0, 3)
+                grid.setColumnStretch(1, 1)
+                grid.setColumnStretch(3, 1)
+            elif element.kind == "callout":
+                grid.addWidget(QtWidgets.QLabel("Anchor X"), 0, 0)
+                grid.addWidget(
+                    self._make_coord_edit(element.anchor[0], lambda v: self._set("anchor", (v, element.anchor[1]))),
+                    0, 1,
+                )
+                grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                grid.addWidget(
+                    self._make_coord_edit(element.anchor[1], lambda v: self._set("anchor", (element.anchor[0], v))),
+                    0, 3,
+                )
+                grid.setColumnStretch(1, 1)
+                grid.setColumnStretch(3, 1)
+            elif is_measure:
+                grid.addWidget(QtWidgets.QLabel("Reference"), 0, 0)
+                grid.addWidget(QtWidgets.QLabel("X"), 0, 1)
+                grid.addWidget(
+                    self._make_coord_edit(element.ref[0], lambda v: self._set("ref", (v, element.ref[1]))),
+                    0, 2,
+                )
+                grid.addWidget(QtWidgets.QLabel("Y"), 0, 3)
+                grid.addWidget(
+                    self._make_coord_edit(element.ref[1], lambda v: self._set("ref", (element.ref[0], v))),
+                    0, 4,
+                )
+                grid.addWidget(QtWidgets.QLabel("Study"), 1, 0)
+                grid.addWidget(QtWidgets.QLabel("X"), 1, 1)
+                grid.addWidget(
+                    self._make_coord_edit(element.study[0], lambda v: self._set("study", (v, element.study[1]))),
+                    1, 2,
+                )
+                grid.addWidget(QtWidgets.QLabel("Y"), 1, 3)
+                grid.addWidget(
+                    self._make_coord_edit(element.study[1], lambda v: self._set("study", (element.study[0], v))),
+                    1, 4,
+                )
+                grid.setColumnStretch(2, 1)
+                grid.setColumnStretch(4, 1)
+            pos_lay.addLayout(grid)
 
-            if rep_modes or element.kind == "polyline":
-                btn_row = QtWidgets.QHBoxLayout()
-                btn_row.setSpacing(6)
-                if element.kind == "polyline":
-                    tbl_btn = QtWidgets.QPushButton("Coordinates\u2026")
-                    tbl_btn.clicked.connect(self._open_polyline_table)
-                    btn_row.addWidget(tbl_btn)
-                    self._coords_btn = tbl_btn
-                for mode_key, label in rep_modes:
-                    btn = QtWidgets.QPushButton(label)
-                    if mode_key == "delete_vertex":
-                        self._delete_vertex_btn = btn
-                        btn.setEnabled(len(element.points) > 2)
-                        btn.setToolTip("Polyline needs at least 2 vertices")
-                    btn.clicked.connect(lambda _checked=False, mk=mode_key: self._reposition(mk))
-                    btn_row.addWidget(btn)
-                btn_row.addStretch(1)
-                pos_lay.addLayout(btn_row)
+        if rep_modes or element.kind == "polyline":
+            btn_row = QtWidgets.QHBoxLayout()
+            btn_row.setSpacing(6)
+            if element.kind == "polyline":
+                tbl_btn = QtWidgets.QPushButton("Coordinates\u2026")
+                tbl_btn.clicked.connect(self._open_polyline_table)
+                btn_row.addWidget(tbl_btn)
+                self._coords_btn = tbl_btn
+            for mode_key, label in rep_modes:
+                btn = QtWidgets.QPushButton(label)
+                if mode_key == "delete_vertex":
+                    self._delete_vertex_btn = btn
+                    self._sync_delete_vertex_btn()
+                btn.clicked.connect(lambda _checked=False, mk=mode_key: self._reposition(mk))
+                btn_row.addWidget(btn)
+            btn_row.addStretch(1)
+            pos_lay.addLayout(btn_row)
 
-            root.addWidget(pos_box)
+        return pos_box
 
-        # --- Group 3: Appearance ---
+    def _build_appearance_group(self, element: MarkupElement, is_measure: bool):
         app_box = QtWidgets.QGroupBox("Appearance")
         app_grid = QtWidgets.QGridLayout(app_box)
         app_grid.setContentsMargins(10, 8, 10, 8)
@@ -558,12 +521,10 @@ class ElementEditorDialog(QtWidgets.QDialog):
         app_grid.addWidget(QtWidgets.QLabel("Opacity"), row_idx, 2)
         app_grid.addWidget(
             self._make_double_spin(element.alpha, 0.1, 1.0, 2, 0.1, lambda v: self._set("alpha", v)),
-            row_idx,
-            3,
+            row_idx, 3,
         )
         row_idx += 1
 
-        # Quick tab10 palette swatches
         swatch_row = QtWidgets.QHBoxLayout()
         swatch_row.setSpacing(4)
         self._color_swatches: list[tuple[str, QtWidgets.QPushButton]] = []
@@ -584,8 +545,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 app_grid.addWidget(QtWidgets.QLabel("Width"), row_idx, 0)
                 app_grid.addWidget(
                     self._make_double_spin(element.linewidth, 0.25, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
-                    row_idx,
-                    1,
+                    row_idx, 1,
                 )
             if hasattr(element, "linestyle"):
                 combo = QtWidgets.QComboBox()
@@ -608,8 +568,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 app_grid.addWidget(QtWidgets.QLabel("Size"), row_idx, 2)
                 app_grid.addWidget(
                     self._make_double_spin(element.markersize, 1.0, 24.0, 1, 0.5, lambda v: self._set("markersize", v)),
-                    row_idx,
-                    3,
+                    row_idx, 3,
                 )
             row_idx += 1
             if hasattr(element, "closed"):
@@ -619,15 +578,13 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 app_grid.addWidget(chk, row_idx, 0, 1, 4)
                 row_idx += 1
 
-        # Typography / arrow / box (for non-measurements where box_visible is not in Label & Format)
         show_box_here = hasattr(element, "box_visible") and not is_measure
         if hasattr(element, "fontsize") or hasattr(element, "arrowstyle") or show_box_here:
             if hasattr(element, "fontsize"):
                 app_grid.addWidget(QtWidgets.QLabel("Font size"), row_idx, 0)
                 app_grid.addWidget(
                     self._make_double_spin(element.fontsize, 6.0, 36.0, 1, 0.5, lambda v: self._set("fontsize", v)),
-                    row_idx,
-                    1,
+                    row_idx, 1,
                 )
             if hasattr(element, "arrowstyle"):
                 combo = QtWidgets.QComboBox()
@@ -654,9 +611,9 @@ class ElementEditorDialog(QtWidgets.QDialog):
 
         app_grid.setColumnStretch(1, 1)
         app_grid.setColumnStretch(3, 1)
-        root.addWidget(app_box)
+        return app_box
 
-        # --- Footer: Delete (left) | Cancel / OK (right) ---
+    def _build_footer(self):
         footer = QtWidgets.QHBoxLayout()
         footer.setSpacing(6)
         del_btn = QtWidgets.QPushButton("Delete")
@@ -676,7 +633,32 @@ class ElementEditorDialog(QtWidgets.QDialog):
         buttons.accepted.connect(self._ok)
         buttons.rejected.connect(self.reject)
         footer.addWidget(buttons)
-        root.addLayout(footer)
+        return footer
+
+    def _sync_delete_vertex_btn(self):
+        if self._delete_vertex_btn is None:
+            return
+        can_delete = len(self.element.points) > 2
+        self._delete_vertex_btn.setEnabled(can_delete)
+        self._delete_vertex_btn.setToolTip("" if can_delete else "Polyline needs at least 2 vertices")
+
+    @staticmethod
+    def _make_coord_edit(value, on_change):
+        edit = QtWidgets.QLineEdit(_fmt_coord(value))
+
+        def _on_edited(text):
+            try:
+                val = float(text.strip())
+                if not math.isfinite(val):
+                    raise ValueError
+            except ValueError:
+                edit.setStyleSheet("border: 1px solid #DC2626;")
+                return
+            edit.setStyleSheet("")
+            on_change(val)
+
+        edit.textEdited.connect(_on_edited)
+        return edit
 
     def _add_box_controls(self, layout: QtWidgets.QHBoxLayout, element: MarkupElement):
         chk = QtWidgets.QCheckBox("Background box")
@@ -772,8 +754,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
     def _open_polyline_table(self):
         dlg = PolylinePointsDialog(self.element, parent=self)
         dlg.exec()
-        if self._delete_vertex_btn is not None:
-            self._delete_vertex_btn.setEnabled(len(self.element.points) > 2)
+        self._sync_delete_vertex_btn()
 
     def _reposition(self, mode_key: str):
         self.action = "reposition"
