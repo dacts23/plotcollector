@@ -8,6 +8,7 @@ from matplotlib.backends.backend_qtagg import (
 )
 from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
+from .magnifier import MagnifierOverlay, is_left_ctrl_event
 from .theme import (
     THEMES,
     build_palette,
@@ -178,6 +179,8 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_timer = QtCore.QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._commit_resize)
+        self.setMouseTracking(True)
+        self.magnifier = MagnifierOverlay(self, parent=self)
 
     def _capture_snapshot(self):
         if self._resize_snapshot is not None or not hasattr(self, "renderer"):
@@ -281,6 +284,28 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_held = False
         self._draw_pending = False
 
+    def mouseMoveEvent(self, event):
+        if self.magnifier.active:
+            self.magnifier.update_position(QtCore.QPointF(_local_point(event)))
+        super().mouseMoveEvent(event)
+
+    def wheelEvent(self, event):
+        if self.magnifier.active:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                self.magnifier.step_zoom(1 if delta > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def leaveEvent(self, event):
+        self.magnifier.deactivate()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.magnifier.deactivate()
+        super().hideEvent(event)
+
     def paintEvent(self, event):
         if self._resize_snapshot is not None:
             painter = QtGui.QPainter(self)
@@ -306,6 +331,14 @@ class _FigureCanvas(FigureCanvasQTAgg):
                     painter.eraseRect(event.rect())
                     painter.drawImage(QtCore.QPoint(0, 0), image)
                     self._draw_rect_callback(painter)
+                    if self.magnifier.active:
+                        self.magnifier.paint(
+                            painter,
+                            image,
+                            self.figure,
+                            self.size(),
+                            self.device_pixel_ratio,
+                        )
                 finally:
                     painter.end()
 
@@ -337,6 +370,7 @@ class _FigurePage(QtWidgets.QWidget):
         layout.addWidget(self.canvas, 1)
 
         self.canvas.mpl_connect("motion_notify_event", self._handle_motion)
+        self.canvas.mpl_connect("draw_event", self._handle_draw)
         actions = getattr(self.toolbar, "_actions", {})
         for key in ("back", "forward", "pan", "zoom"):
             action = actions.get(key)
@@ -347,6 +381,9 @@ class _FigurePage(QtWidgets.QWidget):
     def _handle_motion(self, event):
         if self._on_motion is not None:
             self._on_motion(self, event)
+
+    def _handle_draw(self, _event):
+        self.canvas.magnifier.on_figure_draw()
 
     def _handle_toolbar_state(self):
         if self._on_toolbar_state is not None:
@@ -366,6 +403,7 @@ class _FigurePage(QtWidgets.QWidget):
             for callback_id in list(callbacks):
                 self.canvas.mpl_disconnect(callback_id)
         self.canvas.stop_pending_work()
+        self.canvas.magnifier.release()
         figure = self.canvas.figure
         if figure is not None:
             FigureCanvasAgg(figure)
@@ -873,6 +911,12 @@ class _Viewer(QtWidgets.QMainWindow):
         _QShortcut(QtGui.QKeySequence("Ctrl+F"), self, self._focus_search)
         _QShortcut(QtGui.QKeySequence("Ctrl+T"), self, self._toggle_theme)
 
+        self._app_filter_installed = False
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
         if self._figures:
             self._tree.setCurrentItem(self._plot_items[0])
         else:
@@ -1259,6 +1303,8 @@ class _Viewer(QtWidgets.QMainWindow):
     def _show(self, row):
         if not 0 <= row < len(self._figures):
             return
+        if self._current_page is not None:
+            self._current_page.canvas.magnifier.deactivate()
         if row == self._prefetched_row:
             self._prefetched_row = None
         page = self._page_for(row)
@@ -1406,23 +1452,63 @@ class _Viewer(QtWidgets.QMainWindow):
         return q in " ".join(parts).lower()
 
     def eventFilter(self, watched, event):
-        if watched is getattr(self, "_sidebar", None) and event.type() in (
+        etype = event.type()
+        if etype == QtCore.QEvent.Type.ApplicationDeactivate or (
+            etype == QtCore.QEvent.Type.WindowDeactivate and watched is self
+        ):
+            if self._current_page is not None:
+                self._current_page.canvas.magnifier.deactivate()
+        elif (
+            etype
+            in (
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.QEvent.Type.ShortcutOverride,
+            )
+            and self._current_page is not None
+            and isinstance(watched, QtWidgets.QWidget)
+            and watched.window() is self
+        ):
+            if is_left_ctrl_event(event):
+                if etype == QtCore.QEvent.Type.KeyPress and not event.isAutoRepeat():
+                    canvas = self._current_page.canvas
+                    local = canvas.mapFromGlobal(QtGui.QCursor.pos())
+                    if (
+                        canvas.isVisible()
+                        and canvas._resize_snapshot is None
+                        and canvas.rect().contains(local)
+                        and not self._search_input.hasFocus()
+                    ):
+                        canvas.magnifier.activate(QtCore.QPointF(local))
+            elif (
+                self._current_page.canvas.magnifier.active
+                and event.key() != QtCore.Qt.Key.Key_Control
+            ):
+                self._current_page.canvas.magnifier.deactivate()
+        elif (
+            etype == QtCore.QEvent.Type.KeyRelease
+            and self._current_page is not None
+            and event.key() == QtCore.Qt.Key.Key_Control
+            and not event.isAutoRepeat()
+        ):
+            self._current_page.canvas.magnifier.deactivate()
+
+        if watched is getattr(self, "_sidebar", None) and etype in (
             QtCore.QEvent.Type.Move,
             QtCore.QEvent.Type.Resize,
             QtCore.QEvent.Type.Show,
         ):
             self._position_separator()
-        elif watched is getattr(self, "_search_input", None) and event.type() in (
+        elif watched is getattr(self, "_search_input", None) and etype in (
             QtCore.QEvent.Type.FocusIn,
             QtCore.QEvent.Type.FocusOut,
         ):
-            focused = event.type() == QtCore.QEvent.Type.FocusIn
+            focused = etype == QtCore.QEvent.Type.FocusIn
             self._search_box.setProperty("focused", focused)
             self._search_box.style().unpolish(self._search_box)
             self._search_box.style().polish(self._search_box)
             self._search_box.update()
         elif (
-            event.type() == QtCore.QEvent.Type.EnabledChange
+            etype == QtCore.QEvent.Type.EnabledChange
             and isinstance(watched, QtWidgets.QToolButton)
         ):
             self._sync_toolbar_button(watched)
@@ -1456,6 +1542,11 @@ class _Viewer(QtWidgets.QMainWindow):
             item.setToolTip(0, label)
 
     def _release(self):
+        if getattr(self, "_app_filter_installed", False):
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._app_filter_installed = False
         self._prefetch_timer.stop()
         self._current_page = None
         self._current_index = None
