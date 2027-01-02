@@ -8,9 +8,9 @@ from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 from .elements import (
     ARROWSTYLES,
     BOX_SHAPES,
+    HATCH_PATTERNS,
     LINESTYLES,
     MARKERS,
-    MEASURE_DISPLAY_MODES,
     TAB10_COLORS,
     MarkupElement,
 )
@@ -303,7 +303,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        is_measure = element.kind in ("measure_v", "measure_h")
+        is_measure = element.kind in ("measure_v", "measure_h", "measure_d")
         label_group = self._build_label_group(element, is_measure)
         if label_group is not None:
             root.addWidget(label_group)
@@ -316,7 +316,7 @@ class ElementEditorDialog(QtWidgets.QDialog):
     def _build_label_group(self, element: MarkupElement, is_measure: bool):
         has_label_group = any(
             hasattr(element, attr)
-            for attr in ("text", "label_text", "display_mode", "show_label", "show_coords", "decimals", "pct_decimals")
+            for attr in ("text", "label_text", "show_delta", "show_dx", "show_label", "show_coords", "show_slope", "decimals", "pct_decimals")
         )
         if not has_label_group:
             return None
@@ -354,31 +354,62 @@ class ElementEditorDialog(QtWidgets.QDialog):
             lbl_lay.addLayout(row)
             self._text_edit = edit
 
-        if hasattr(element, "display_mode") or hasattr(element, "show_label") or hasattr(element, "show_coords"):
+        if (
+            hasattr(element, "show_delta")
+            or hasattr(element, "show_dx")
+            or hasattr(element, "show_label")
+            or hasattr(element, "show_coords")
+            or hasattr(element, "show_slope")
+        ):
             row = QtWidgets.QHBoxLayout()
             row.setSpacing(10)
-            if hasattr(element, "display_mode"):
-                combo = QtWidgets.QComboBox()
-                for key, label in MEASURE_DISPLAY_MODES:
-                    combo.addItem(label, key)
-                cur_idx = next(
-                    (i for i, (k, _l) in enumerate(MEASURE_DISPLAY_MODES) if k == element.display_mode),
-                    0,
-                )
-                combo.setCurrentIndex(cur_idx)
-                combo.currentIndexChanged.connect(
-                    lambda idx, c=combo: self._set("display_mode", c.itemData(idx))
-                )
-                row.addWidget(QtWidgets.QLabel("Display"))
-                row.addWidget(combo, 1)
-                self._display_combo = combo
-                if hasattr(self, "_text_edit") and isinstance(self._text_edit, QtWidgets.QLineEdit):
-                    self._display_combo.setEnabled(not bool(self._text_edit.text().strip()))
-                    self._text_edit.textChanged.connect(
-                        lambda t, c=combo: c.setEnabled(not bool(t.strip()))
+            if hasattr(element, "show_dx"):
+                for attr, label in (
+                    ("show_dx", "\u0394x"),
+                    ("show_dy", "\u0394y"),
+                    ("show_dist", "d"),
+                    ("show_slope", "m"),
+                    ("show_angle", "\u03b8"),
+                    ("show_inv_dx", "1/\u0394x"),
+                ):
+                    chk = QtWidgets.QCheckBox(label)
+                    chk.setChecked(bool(getattr(element, attr)))
+                    chk.toggled.connect(lambda v, a=attr: self._set(a, v))
+                    row.addWidget(chk)
+                    setattr(self, f"_{attr}_chk", chk)
+            if hasattr(element, "show_delta"):
+                d_chk = QtWidgets.QCheckBox("Delta")
+                d_chk.setChecked(element.show_delta)
+                d_chk.toggled.connect(lambda v: self._set("show_delta", v))
+                p_chk = QtWidgets.QCheckBox("%")
+                p_chk.setChecked(element.show_pct)
+                p_chk.toggled.connect(lambda v: self._set("show_pct", v))
+                sym = "\u0394y" if element.orientation == "vertical" else "\u0394x"
+                pfx_chk = QtWidgets.QCheckBox(f"{sym}=")
+                pfx_chk.setToolTip(f"Show '{sym} = ' prefix")
+                pfx_chk.setChecked(element.show_prefix)
+                pfx_chk.toggled.connect(lambda v: self._set("show_prefix", v))
+                row.addWidget(d_chk)
+                row.addWidget(p_chk)
+                row.addWidget(pfx_chk)
+                self._show_delta_chk = d_chk
+                self._show_pct_chk = p_chk
+                self._show_prefix_chk = pfx_chk
+
+                def _sync_measure_checks():
+                    auto = not (
+                        hasattr(self, "_text_edit")
+                        and isinstance(self._text_edit, QtWidgets.QLineEdit)
+                        and bool(self._text_edit.text().strip())
                     )
-                if hasattr(element, "box_visible"):
-                    self._add_box_controls(row, element)
+                    d_chk.setEnabled(auto)
+                    p_chk.setEnabled(auto)
+                    pfx_chk.setEnabled(auto and d_chk.isChecked())
+
+                d_chk.toggled.connect(lambda _v: _sync_measure_checks())
+                if hasattr(self, "_text_edit") and isinstance(self._text_edit, QtWidgets.QLineEdit):
+                    self._text_edit.textChanged.connect(lambda _t: _sync_measure_checks())
+                _sync_measure_checks()
             if hasattr(element, "show_label"):
                 chk = QtWidgets.QCheckBox("Show numeric label")
                 chk.setChecked(element.show_label)
@@ -389,6 +420,12 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 chk.setChecked(element.show_coords)
                 chk.toggled.connect(lambda v: self._set("show_coords", v))
                 row.addWidget(chk)
+            if hasattr(element, "show_slope") and element.kind != "measure_d":
+                chk = QtWidgets.QCheckBox("Show slope")
+                chk.setChecked(element.show_slope)
+                chk.toggled.connect(lambda v: self._set("show_slope", v))
+                row.addWidget(chk)
+                self._show_slope_chk = chk
             row.addStretch(1)
             lbl_lay.addLayout(row)
 
@@ -412,14 +449,50 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 row.addWidget(QtWidgets.QLabel("Pct dec."))
                 row.addWidget(spin)
                 self._pct_decimals_spin = spin
+            if hasattr(element, "label_side"):
+                side_combo = QtWidgets.QComboBox()
+                sides = (
+                    (("right", "Right"), ("left", "Left"))
+                    if element.orientation == "vertical"
+                    else (("top", "Top"), ("bottom", "Bottom"))
+                )
+                for key, label in sides:
+                    side_combo.addItem(label, key)
+                side_idx = next(
+                    (i for i, (k, _l) in enumerate(sides) if k == element.label_side), 0
+                )
+                side_combo.setCurrentIndex(side_idx)
+                side_combo.currentIndexChanged.connect(
+                    lambda idx, c=side_combo: self._set("label_side", c.itemData(idx))
+                )
+                row.addWidget(QtWidgets.QLabel("Side"))
+                row.addWidget(side_combo)
+                self._label_side_combo = side_combo
             row.addStretch(1)
             lbl_lay.addLayout(row)
+
+        if is_measure and hasattr(element, "box_visible"):
+            box_row = QtWidgets.QHBoxLayout()
+            box_row.setSpacing(8)
+            self._add_box_controls(box_row, element)
+            if hasattr(element, "show_pivots"):
+                piv_chk = QtWidgets.QCheckBox("Pivots")
+                piv_chk.setChecked(bool(element.show_pivots))
+                piv_chk.setToolTip("Show dots at reference and study points")
+                piv_chk.toggled.connect(lambda v: self._set("show_pivots", v))
+                box_row.addWidget(piv_chk)
+                self._show_pivots_chk = piv_chk
+            box_row.addStretch(1)
+            lbl_lay.addLayout(box_row)
 
         return lbl_box
 
     def _build_position_group(self, element: MarkupElement, is_measure: bool):
         rep_modes = element.reposition_modes()
-        has_coords = element.kind in ("hline", "vline", "point", "callout", "measure_v", "measure_h")
+        has_coords = (
+            element.kind in ("hline", "vline", "hspan", "vspan", "point", "callout", "measure_v", "measure_h", "measure_d")
+            or element.kind.startswith("shape_")
+        )
         if not (has_coords or rep_modes):
             return None
         pos_box = QtWidgets.QGroupBox("Position")
@@ -439,6 +512,69 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
                 grid.addWidget(self._make_coord_edit(element.x, lambda v: self._set("x", v)), 0, 1)
                 grid.setColumnStretch(1, 1)
+            elif element.kind in ("hspan", "vspan"):
+                lbl_prefix = "Y" if element.kind == "hspan" else "X"
+                grid.addWidget(QtWidgets.QLabel(f"{lbl_prefix}1"), 0, 0)
+                grid.addWidget(self._make_coord_edit(element.v0, lambda v: self._set("v0", v)), 0, 1)
+                grid.addWidget(QtWidgets.QLabel(f"{lbl_prefix}2"), 0, 2)
+                grid.addWidget(self._make_coord_edit(element.v1, lambda v: self._set("v1", v)), 0, 3)
+                grid.setColumnStretch(1, 1)
+                grid.setColumnStretch(3, 1)
+            elif element.kind.startswith("shape_"):
+                if element.shape in ("triangle", "foci_ellipse"):
+                    labels = ("F1", "F2", "Pt") if element.shape == "foci_ellipse" else ("V1", "V2", "V3")
+                    for vi, (vx, vy) in enumerate(element.vertices):
+                        attr = ("p0", "p1", "p2")[vi]
+                        grid.addWidget(QtWidgets.QLabel(f"{labels[vi]} X"), vi, 0)
+                        grid.addWidget(
+                            self._make_coord_edit(vx, lambda v, a=attr: self._set(a, (v, getattr(element, a)[1]))),
+                            vi, 1,
+                        )
+                        grid.addWidget(QtWidgets.QLabel("Y"), vi, 2)
+                        grid.addWidget(
+                            self._make_coord_edit(vy, lambda v, a=attr: self._set(a, (getattr(element, a)[0], v))),
+                            vi, 3,
+                        )
+                elif element.shape == "square_corners":
+                    grid.addWidget(QtWidgets.QLabel("Corner 1 X"), 0, 0)
+                    grid.addWidget(self._make_coord_edit(element.p0[0], lambda v: self._set("p0", (v, element.p0[1]))), 0, 1)
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                    grid.addWidget(self._make_coord_edit(element.p0[1], lambda v: self._set("p0", (element.p0[0], v))), 0, 3)
+                    grid.addWidget(QtWidgets.QLabel("Side"), 1, 0)
+                    grid.addWidget(
+                        self._make_coord_edit(
+                            element._bounds()[2],
+                            lambda v: self._set("p1", (
+                                element.p0[0] + (1.0 if element.p1[0] >= element.p0[0] else -1.0) * max(1e-9, abs(v)),
+                                element.p0[1] + (1.0 if element.p1[1] >= element.p0[1] else -1.0) * max(1e-9, abs(v)),
+                            )),
+                        ),
+                        1, 1,
+                    )
+                else:
+                    cx, cy = element.center
+                    grid.addWidget(QtWidgets.QLabel("Center X"), 0, 0)
+                    grid.addWidget(self._make_coord_edit(cx, lambda v: self._set("center", (v, element.center[1]))), 0, 1)
+                    grid.addWidget(QtWidgets.QLabel("Y"), 0, 2)
+                    grid.addWidget(self._make_coord_edit(cy, lambda v: self._set("center", (element.center[0], v))), 0, 3)
+                    if element.shape == "circle":
+                        grid.addWidget(QtWidgets.QLabel("Radius"), 1, 0)
+                        grid.addWidget(self._make_coord_edit(element.radius, lambda v: self._set("radius", v)), 1, 1)
+                    elif element.shape == "oval":
+                        grid.addWidget(QtWidgets.QLabel("Rx"), 1, 0)
+                        grid.addWidget(self._make_coord_edit(element.rx, lambda v: self._set("rx", v)), 1, 1)
+                        grid.addWidget(QtWidgets.QLabel("Ry"), 1, 2)
+                        grid.addWidget(self._make_coord_edit(element.ry, lambda v: self._set("ry", v)), 1, 3)
+                    elif element.shape == "square":
+                        grid.addWidget(QtWidgets.QLabel("Side"), 1, 0)
+                        grid.addWidget(self._make_coord_edit(element.side, lambda v: self._set("side", v)), 1, 1)
+                    else:
+                        grid.addWidget(QtWidgets.QLabel("Width"), 1, 0)
+                        grid.addWidget(self._make_coord_edit(element.rect_width, lambda v: self._set("rect_width", v)), 1, 1)
+                        grid.addWidget(QtWidgets.QLabel("Height"), 1, 2)
+                        grid.addWidget(self._make_coord_edit(element.rect_height, lambda v: self._set("rect_height", v)), 1, 3)
+                grid.setColumnStretch(1, 1)
+                grid.setColumnStretch(3, 1)
             elif element.kind == "point":
                 grid.addWidget(QtWidgets.QLabel("X"), 0, 0)
                 grid.addWidget(self._make_coord_edit(element.x, lambda v: self._set("x", v)), 0, 1)
@@ -516,13 +652,19 @@ class ElementEditorDialog(QtWidgets.QDialog):
         row_idx = 0
         self._color_btn = QtWidgets.QPushButton()
         self._color_btn.clicked.connect(self._pick_color)
-        app_grid.addWidget(QtWidgets.QLabel("Color"), row_idx, 0)
+        app_grid.addWidget(QtWidgets.QLabel("Border" if element.kind in ("hspan", "vspan") else "Color"), row_idx, 0)
         app_grid.addWidget(self._color_btn, row_idx, 1)
-        app_grid.addWidget(QtWidgets.QLabel("Opacity"), row_idx, 2)
-        app_grid.addWidget(
-            self._make_double_spin(element.alpha, 0.1, 1.0, 2, 0.1, lambda v: self._set("alpha", v)),
-            row_idx, 3,
-        )
+        if element.kind not in ("hspan", "vspan"):
+            app_grid.addWidget(QtWidgets.QLabel("Opacity"), row_idx, 2)
+            app_grid.addWidget(
+                self._make_double_spin(element.alpha, 0.1, 1.0, 2, 0.1, lambda v: self._set("alpha", v)),
+                row_idx, 3,
+            )
+        else:
+            app_grid.addWidget(QtWidgets.QLabel("Border W"), row_idx, 2)
+            bw_spin = self._make_double_spin(element.linewidth, 0.0, 10.0, 2, 0.25, lambda v: self._set("linewidth", v))
+            app_grid.addWidget(bw_spin, row_idx, 3)
+            self._span_bw_spin = bw_spin
         row_idx += 1
 
         swatch_row = QtWidgets.QHBoxLayout()
@@ -540,11 +682,23 @@ class ElementEditorDialog(QtWidgets.QDialog):
         self._sync_color_btn()
         row_idx += 1
 
-        if hasattr(element, "linewidth") or hasattr(element, "linestyle"):
+        if element.kind in ("hspan", "vspan"):
+            ls_combo = QtWidgets.QComboBox()
+            ls_combo.addItems(LINESTYLES)
+            ls_combo.setCurrentText(element.linestyle)
+            ls_combo.setEnabled(element.linewidth > 0.0)
+            ls_combo.currentTextChanged.connect(lambda v: self._set("linestyle", v))
+            self._span_bw_spin.valueChanged.connect(lambda v, c=ls_combo: c.setEnabled(v > 0.0))
+            app_grid.addWidget(QtWidgets.QLabel("Style"), row_idx, 0)
+            app_grid.addWidget(ls_combo, row_idx, 1)
+            self._span_ls_combo = ls_combo
+            row_idx += 1
+        elif hasattr(element, "linewidth") or hasattr(element, "linestyle"):
             if hasattr(element, "linewidth"):
+                lw_min = 0.0 if element.kind in ("hspan", "vspan") else 0.25
                 app_grid.addWidget(QtWidgets.QLabel("Width"), row_idx, 0)
                 app_grid.addWidget(
-                    self._make_double_spin(element.linewidth, 0.25, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
+                    self._make_double_spin(element.linewidth, lw_min, 10.0, 2, 0.25, lambda v: self._set("linewidth", v)),
                     row_idx, 1,
                 )
             if hasattr(element, "linestyle"):
@@ -576,7 +730,23 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 chk.setChecked(element.closed)
                 chk.toggled.connect(lambda v: self._set("closed", v))
                 app_grid.addWidget(chk, row_idx, 0, 1, 4)
+                self._closed_chk = chk
                 row_idx += 1
+
+        if hasattr(element, "fill_enabled"):
+            fill_row = QtWidgets.QHBoxLayout()
+            fill_row.setSpacing(6)
+            pattern_row = QtWidgets.QHBoxLayout()
+            pattern_row.setSpacing(6)
+            self._add_fill_controls(
+                fill_row, pattern_row, element, closed_chk=getattr(self, "_closed_chk", None)
+            )
+            fill_row.addStretch(1)
+            pattern_row.addStretch(1)
+            app_grid.addLayout(fill_row, row_idx, 0, 1, 4)
+            row_idx += 1
+            app_grid.addLayout(pattern_row, row_idx, 0, 1, 4)
+            row_idx += 1
 
         show_box_here = hasattr(element, "box_visible") and not is_measure
         if hasattr(element, "fontsize") or hasattr(element, "arrowstyle") or show_box_here:
@@ -586,7 +756,16 @@ class ElementEditorDialog(QtWidgets.QDialog):
                     self._make_double_spin(element.fontsize, 6.0, 36.0, 1, 0.5, lambda v: self._set("fontsize", v)),
                     row_idx, 1,
                 )
-            if hasattr(element, "arrowstyle"):
+            if hasattr(element, "rotation"):
+                rot_spin = self._make_double_spin(
+                    element.rotation, -360.0, 360.0, 1, 15.0, lambda v: self._set("rotation", v)
+                )
+                rot_spin.setSuffix("\u00b0")
+                app_grid.addWidget(QtWidgets.QLabel("Rotation"), row_idx, 2)
+                app_grid.addWidget(rot_spin, row_idx, 3)
+                self._rotation_spin = rot_spin
+                show_box_here = False
+            elif hasattr(element, "arrowstyle"):
                 combo = QtWidgets.QComboBox()
                 combo.addItems(ARROWSTYLES)
                 combo.setCurrentText(element.arrowstyle)
@@ -601,10 +780,23 @@ class ElementEditorDialog(QtWidgets.QDialog):
                 app_grid.addLayout(box_row, row_idx, 2, 1, 2)
                 show_box_here = False
             row_idx += 1
+            if hasattr(element, "rotation") and hasattr(element, "box_visible"):
+                box_row = QtWidgets.QHBoxLayout()
+                box_row.setSpacing(8)
+                self._add_box_controls(box_row, element)
+                box_row.addStretch(1)
+                app_grid.addLayout(box_row, row_idx, 0, 1, 4)
+                row_idx += 1
             if show_box_here:
                 box_row = QtWidgets.QHBoxLayout()
                 box_row.setSpacing(8)
                 self._add_box_controls(box_row, element)
+                if hasattr(element, "show_point"):
+                    pt_chk = QtWidgets.QCheckBox("Anchor point")
+                    pt_chk.setChecked(element.show_point)
+                    pt_chk.toggled.connect(lambda v: self._set("show_point", v))
+                    box_row.addWidget(pt_chk)
+                    self._show_point_chk = pt_chk
                 box_row.addStretch(1)
                 app_grid.addLayout(box_row, row_idx, 0, 1, 4)
                 row_idx += 1
@@ -701,6 +893,94 @@ class ElementEditorDialog(QtWidgets.QDialog):
             layout.addWidget(shape_combo)
             self._box_shape_combo = shape_combo
 
+    def _add_fill_controls(
+        self,
+        fill_layout: QtWidgets.QHBoxLayout,
+        pattern_layout: QtWidgets.QHBoxLayout,
+        element: MarkupElement,
+        closed_chk=None,
+    ):
+        fill_chk = QtWidgets.QCheckBox("Fill")
+        fill_chk.setChecked(bool(element.fill_enabled))
+        fill_chk.toggled.connect(lambda v: self._set("fill_enabled", v))
+        fill_layout.addWidget(fill_chk)
+        self._fill_chk = fill_chk
+
+        fc_btn = QtWidgets.QPushButton()
+        fc_btn.setFixedWidth(68)
+        fc_btn.setToolTip("Fill color")
+
+        def _sync_fc():
+            hx = element.fill_color or element.color
+            c = QtGui.QColor(hx)
+            lum = color_luminance((c.redF(), c.greenF(), c.blueF(), 1.0))
+            fg = "#0F172A" if lum > 0.45 else "#FFFFFF"
+            fc_btn.setText(hx.upper())
+            fc_btn.setStyleSheet(
+                f"background-color: {hx}; color: {fg}; border-radius: 3px; padding: 2px 6px; font-size: 11px;"
+            )
+
+        def _pick_fc():
+            for i, hex_code in enumerate(TAB10_COLORS):
+                QtWidgets.QColorDialog.setCustomColor(i, QtGui.QColor(hex_code))
+            chosen = QtWidgets.QColorDialog.getColor(
+                QtGui.QColor(element.fill_color or element.color), self, "Choose fill color"
+            )
+            if chosen.isValid():
+                self._set("fill_color", chosen.name())
+                _sync_fc()
+
+        fc_btn.clicked.connect(_pick_fc)
+        _sync_fc()
+        self._sync_fill_color_btn = _sync_fc
+        fill_layout.addWidget(fc_btn)
+        self._fill_color_btn = fc_btn
+
+        alpha_spin = self._make_double_spin(
+            element.fill_alpha, 0.05, 1.0, 2, 0.05, lambda v: self._set("fill_alpha", v)
+        )
+        alpha_spin.setToolTip("Fill opacity")
+        fill_layout.addWidget(QtWidgets.QLabel("\u03b1"))
+        fill_layout.addWidget(alpha_spin)
+        self._fill_alpha_spin = alpha_spin
+
+        hatch_combo = QtWidgets.QComboBox()
+        for key, label in HATCH_PATTERNS:
+            hatch_combo.addItem(label, key)
+        cur_idx = next((i for i, (k, _l) in enumerate(HATCH_PATTERNS) if k == element.hatch), 0)
+        hatch_combo.setCurrentIndex(cur_idx)
+        hatch_combo.setToolTip("Fill pattern")
+        hatch_combo.currentIndexChanged.connect(
+            lambda idx, c=hatch_combo: self._set("hatch", c.itemData(idx))
+        )
+        pattern_layout.addWidget(QtWidgets.QLabel("Pattern"))
+        pattern_layout.addWidget(hatch_combo)
+        self._fill_hatch_combo = hatch_combo
+
+        density_spin = QtWidgets.QSpinBox()
+        density_spin.setRange(1, 6)
+        density_spin.setValue(int(element.hatch_density))
+        density_spin.setToolTip("Pattern density (1 = sparse, 6 = dense)")
+        density_spin.valueChanged.connect(lambda v: self._set("hatch_density", int(v)))
+        pattern_layout.addWidget(QtWidgets.QLabel("Density"))
+        pattern_layout.addWidget(density_spin)
+        self._fill_density_spin = density_spin
+
+        def _sync_enabled():
+            can_fill = closed_chk.isChecked() if closed_chk is not None else True
+            fill_chk.setEnabled(can_fill)
+            active = can_fill and fill_chk.isChecked()
+            fc_btn.setEnabled(active)
+            alpha_spin.setEnabled(active)
+            hatch_combo.setEnabled(active)
+            density_spin.setEnabled(active and bool(hatch_combo.currentData()))
+
+        fill_chk.toggled.connect(lambda _v: _sync_enabled())
+        hatch_combo.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        if closed_chk is not None:
+            closed_chk.toggled.connect(lambda _v: _sync_enabled())
+        _sync_enabled()
+
     @staticmethod
     def _make_double_spin(value, lo, hi, decimals, step, on_change):
         spin = QtWidgets.QDoubleSpinBox()
@@ -714,6 +994,9 @@ class ElementEditorDialog(QtWidgets.QDialog):
     def _select_color(self, hex_code: str):
         self._set("color", hex_code)
         self._sync_color_btn()
+        sync_fc = getattr(self, "_sync_fill_color_btn", None)
+        if sync_fc is not None:
+            sync_fc()
 
     def _sync_color_btn(self):
         c = QtGui.QColor(self.element.color)

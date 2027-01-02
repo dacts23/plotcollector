@@ -2,23 +2,30 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 from matplotlib.backends.qt_compat import QtCore, QtGui
 
 from .elements import (
     AxLineElement,
     CalloutElement,
+    DiagonalMeasurementElement,
     HLineElement,
+    MarkupElement,
     MeasurementElement,
     PointElement,
     PolylineElement,
+    ShapeElement,
+    SpanElement,
     TextElement,
     VLineElement,
     clip_segment_to_rect_edge,
     data_to_qt,
     default_markup_color,
     format_measurement_text,
+    measurement_label_placement,
     qt_to_data,
     scale_midpoint,
+    shape_bounds,
 )
 from .label_cache import _LabelSprite
 from .spatial import ScaleTransform, axes_at_point, plot_is_dark, qt_pen_style
@@ -62,6 +69,7 @@ def draw_ghost_text_sprite(
     va: str = "baseline",
     multialignment: str = "left",
     fontfamily: str | None = None,
+    rotation: float = 0.0,
     throttle_key: str | None = None,
     bypass_throttle: bool = False,
 ) -> QtCore.QRectF | None:
@@ -82,6 +90,7 @@ def draw_ghost_text_sprite(
         va=va,
         multialignment=multialignment,
         fontfamily=fontfamily,
+        rotation=rotation,
         throttle_key=throttle_key,
         bypass_throttle=bypass_throttle,
     )
@@ -310,7 +319,7 @@ def draw_measurement_preview(
     color: QtGui.QColor,
     is_dark: bool,
     linewidth: float = 0.75,
-    fontsize: float = 7.5,
+    fontsize: float = 8.0,
     box_visible: bool = True,
     box_outline: bool = False,
     box_shape: str = "rounded",
@@ -319,6 +328,12 @@ def draw_measurement_preview(
     pct_decimals: int = 2,
     display_mode: str = "both",
     label_text: str = "",
+    show_delta: bool | None = None,
+    show_pct: bool | None = None,
+    show_prefix: bool = False,
+    show_pivots: bool = False,
+    label_side: str | None = None,
+    arrowstyle: str = "-|>",
     pt_to_px: float = 100.0 / 72.0,
     throttle_key: str | None = None,
     bypass_throttle: bool = False,
@@ -348,28 +363,41 @@ def draw_measurement_preview(
     w_color.setAlphaF(color.alphaF() * 0.75)
     painter.setPen(
         QtGui.QPen(
-            w_color, max(0.5, linewidth * 0.65 * pt_to_px), QtCore.Qt.PenStyle.DotLine
+            w_color, max(0.85, linewidth * 1.0 * pt_to_px), QtCore.Qt.PenStyle.DotLine
         )
     )
     painter.drawLine(QtCore.QLineF(w_ref[0], w_ref[1], b0[0], b0[1]))
     painter.drawLine(QtCore.QLineF(w_std[0], w_std[1], b1[0], b1[1]))
 
-    # Anchor dots
-    draw_ghost_marker(painter, w_ref[0], w_ref[1], "o", 3.5, color, pt_to_px=pt_to_px)
-    draw_ghost_marker(painter, w_std[0], w_std[1], "o", 3.5, color, pt_to_px=pt_to_px)
+    # Anchor dots (optional pivots, off by default)
+    if show_pivots:
+        draw_ghost_marker(painter, w_ref[0], w_ref[1], "o", 3.5, color, pt_to_px=pt_to_px)
+        draw_ghost_marker(painter, w_std[0], w_std[1], "o", 3.5, color, pt_to_px=pt_to_px)
 
-    # Dimension bar & arrowheads (matches Matplotlib mutation_scale=10pt, shrink=0)
-    draw_ghost_arrow(
-        painter,
-        b0,
-        b1,
-        color,
-        linewidth,
-        "<->",
-        pt_to_px=pt_to_px,
-        mutation_scale=10.0,
-        shrink=0.0,
-    )
+    # Dimension bar & one-sided arrow pointing to study (b1), matching xy=bar[1], xytext=bar[0]
+    if arrowstyle != "None":
+        draw_ghost_arrow(
+            painter,
+            b1,
+            b0,
+            color,
+            linewidth,
+            arrowstyle,
+            pt_to_px=pt_to_px,
+            mutation_scale=10.0,
+            shrink=0.0,
+        )
+
+    # Small orthogonal end caps at both ends of the dimension bar
+    cap_half = 4.5 * pt_to_px
+    painter.save()
+    painter.setPen(QtGui.QPen(color, max(0.85, float(linewidth) * pt_to_px)))
+    for pt in (b0, b1):
+        if vertical:
+            painter.drawLine(QtCore.QLineF(pt[0] - cap_half, pt[1], pt[0] + cap_half, pt[1]))
+        else:
+            painter.drawLine(QtCore.QLineF(pt[0], pt[1] - cap_half, pt[0], pt[1] + cap_half))
+    painter.restore()
 
     # Live formatted readout sprite
     mid_qt = data_to_qt(ax, mid_d[0], mid_d[1], canvas_h, dpr)
@@ -383,11 +411,15 @@ def draw_measurement_preview(
         pct_decimals=pct_decimals,
         display_mode=display_mode,
         label_text=label_text,
+        show_prefix=show_prefix,
+        show_delta=show_delta,
+        show_pct=show_pct,
     )
-    ox = 8.0 * pt_to_px if vertical else 0.0
-    oy = 0.0 if vertical else -8.0 * pt_to_px
-    ha = "left" if vertical else "center"
-    va = "center" if vertical else "bottom"
+    if not text:
+        return
+    (ox_pt, oy_pt), ha, va, multialign = measurement_label_placement(orientation, label_side)
+    ox = ox_pt * pt_to_px
+    oy = -oy_pt * pt_to_px
     draw_ghost_text_sprite(
         sprite_cache,
         painter,
@@ -407,7 +439,7 @@ def draw_measurement_preview(
         box_linewidth=box_linewidth,
         ha=ha,
         va=va,
-        multialignment="left",
+        multialignment=multialign,
         fontfamily="monospace",
         throttle_key=throttle_key,
         bypass_throttle=bypass_throttle,
@@ -443,7 +475,7 @@ def _paint_reposition_preview(
                 lx,
                 ty,
                 lbl,
-                8.5,
+                elem.fontsize,
                 elem.color,
                 elem.alpha,
                 is_dark,
@@ -475,7 +507,7 @@ def _paint_reposition_preview(
                 tx,
                 ly,
                 lbl,
-                8.5,
+                elem.fontsize,
                 elem.color,
                 elem.alpha,
                 is_dark,
@@ -501,7 +533,7 @@ def _paint_reposition_preview(
                     tx + 8.0 * pt_to_px,
                     ty - 8.0 * pt_to_px,
                     lbl,
-                    8.5,
+                    elem.fontsize,
                     elem.color,
                     elem.alpha,
                     is_dark,
@@ -529,6 +561,7 @@ def _paint_reposition_preview(
             box_outline=elem.box_outline,
             box_shape=elem.box_shape,
             box_linewidth=elem.box_linewidth,
+            rotation=elem.rotation,
             ha="left",
             va="baseline",
         )
@@ -582,8 +615,28 @@ def _paint_reposition_preview(
                         mutation_scale=elem.fontsize,
                         shrink=2.0 * pt_to_px,
                     )
+            if elem.show_point:
+                draw_ghost_marker(painter, ap[0], ap[1], "o", 3.5, gc, pt_to_px=pt_to_px)
             if sp is not None:
                 blit_sprite(painter, sp, tp[0], tp[1], dpr)
+    elif isinstance(elem, AxLineElement) and rk == "move_slope":
+        draw_ghost_text_sprite(
+            sc,
+            painter,
+            ax,
+            figure,
+            dpr,
+            tx,
+            ty,
+            elem.formatted_slope(),
+            elem.fontsize,
+            elem.color,
+            elem.alpha,
+            is_dark,
+            box_visible=True,
+            ha="center",
+            va="center",
+        )
     elif isinstance(elem, AxLineElement) and ctrl._points:
         pen = QtGui.QPen(
             gc, max(0.8, elem.linewidth * pt_to_px), qt_pen_style(elem.linestyle)
@@ -638,6 +691,104 @@ def _paint_reposition_preview(
                 elem.closed,
                 pt_to_px=pt_to_px,
             )
+    elif isinstance(elem, ShapeElement):
+        cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+        if cur_d is None:
+            return
+        tmp_p0, tmp_p1, tmp_p2 = elem.p0, elem.p1, elem.p2
+        if rk == "move_center":
+            cx, cy = elem.center
+            dx, dy = cur_d[0] - cx, cur_d[1] - cy
+            tmp_p0 = (elem.p0[0] + dx, elem.p0[1] + dy)
+            tmp_p1 = (elem.p1[0] + dx, elem.p1[1] + dy)
+            if tmp_p2 is not None:
+                tmp_p2 = (tmp_p2[0] + dx, tmp_p2[1] + dy)
+        elif rk == "move_radius":
+            r = max(1e-6, math.hypot(cur_d[0] - elem.p0[0], cur_d[1] - elem.p0[1]))
+            tmp_p1 = (elem.p0[0] + r, elem.p0[1] + r)
+        elif rk == "move_radii":
+            tmp_p1 = (elem.p0[0] + max(1e-6, abs(cur_d[0] - elem.p0[0])), elem.p0[1] + max(1e-6, abs(cur_d[1] - elem.p0[1])))
+        elif rk == "move_size":
+            h = max(1e-6, max(abs(cur_d[0] - elem.p0[0]), abs(cur_d[1] - elem.p0[1])))
+            tmp_p1 = (elem.p0[0] + h, elem.p0[1] + h)
+        elif rk in ("move_p0", "move_v0"):
+            tmp_p0 = cur_d
+        elif rk in ("move_p1", "move_v1"):
+            tmp_p1 = cur_d
+        elif rk == "move_v2":
+            tmp_p2 = cur_d
+        painter.setPen(QtGui.QPen(gc, max(0.8, elem.linewidth * pt_to_px), qt_pen_style(elem.linestyle)))
+        if elem.fill_enabled:
+            fc = QtGui.QColor(elem.fill_color or elem.color)
+            fc.setAlphaF(min(0.45, elem.fill_alpha))
+            painter.setBrush(fc)
+        else:
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        if elem.shape == "foci_ellipse":
+            tmp = ShapeElement(ax, "foci_ellipse", tmp_p0, tmp_p1, tmp_p2 or tmp_p1)
+            qpts = [data_to_qt(ax, p[0], p[1], canvas_h, dpr) for p in tmp._perimeter_points(65)]
+            if all(p is not None for p in qpts):
+                painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(p[0], p[1]) for p in qpts]))
+            for fp in (tmp_p0, tmp_p1):
+                qp = data_to_qt(ax, fp[0], fp[1], canvas_h, dpr)
+                if qp is not None:
+                    draw_ghost_marker(painter, qp[0], qp[1], "+", 5.0, gc, pt_to_px=pt_to_px)
+        elif elem.shape == "triangle":
+            qpts = [data_to_qt(ax, v[0], v[1], canvas_h, dpr) for v in (tmp_p0, tmp_p1, tmp_p2 or tmp_p1)]
+            if all(p is not None for p in qpts):
+                painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(p[0], p[1]) for p in qpts]))
+        else:
+            x0, y0, w, h = shape_bounds(elem.shape, tmp_p0, tmp_p1)
+            q0 = data_to_qt(ax, x0, y0, canvas_h, dpr)
+            q1 = data_to_qt(ax, x0 + w, y0 + h, canvas_h, dpr)
+            if q0 is not None and q1 is not None:
+                rect = QtCore.QRectF(min(q0[0], q1[0]), min(q0[1], q1[1]), max(1.0, abs(q1[0] - q0[0])), max(1.0, abs(q1[1] - q0[1])))
+                if elem.shape in ("oval", "circle"):
+                    painter.drawEllipse(rect)
+                else:
+                    painter.drawRect(rect)
+    elif isinstance(elem, SpanElement):
+        cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+        if cur_d is not None:
+            is_h = elem.orientation == "horizontal"
+            v0, v1 = elem.v0, elem.v1
+            cur_v = cur_d[1] if is_h else cur_d[0]
+            if rk == "move_start":
+                v0 = cur_v
+            elif rk == "move_end":
+                v1 = cur_v
+            p0 = data_to_qt(ax, 1.0, min(v0, v1), canvas_h, dpr) if is_h else data_to_qt(ax, min(v0, v1), 1.0, canvas_h, dpr)
+            p1 = data_to_qt(ax, 1.0, max(v0, v1), canvas_h, dpr) if is_h else data_to_qt(ax, max(v0, v1), 1.0, canvas_h, dpr)
+            if p0 is not None and p1 is not None:
+                band = (
+                    QtCore.QRectF(st.ax_x0, min(p0[1], p1[1]), st.ax_x1 - st.ax_x0, max(1.0, abs(p1[1] - p0[1])))
+                    if is_h
+                    else QtCore.QRectF(min(p0[0], p1[0]), st.ax_y0, max(1.0, abs(p1[0] - p0[0])), st.ax_y1 - st.ax_y0)
+                )
+                painter.fillRect(band, gc)
+    elif isinstance(elem, DiagonalMeasurementElement):
+        cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+        if cur_d is not None:
+            ref_d = cur_d if rk == "move_ref" else elem.ref
+            study_d = cur_d if rk == "move_study" else elem.study
+            p0 = data_to_qt(ax, ref_d[0], ref_d[1], canvas_h, dpr)
+            p1 = data_to_qt(ax, study_d[0], study_d[1], canvas_h, dpr)
+            if p0 is not None and p1 is not None:
+                if elem.show_pivots:
+                    draw_ghost_marker(painter, p0[0], p0[1], "o", 3.5, gc, pt_to_px=pt_to_px)
+                    draw_ghost_marker(painter, p1[0], p1[1], "o", 3.5, gc, pt_to_px=pt_to_px)
+                if elem.arrowstyle != "None":
+                    draw_ghost_arrow(painter, p1, p0, gc, elem.linewidth, elem.arrowstyle, pt_to_px=pt_to_px, mutation_scale=10.0, shrink=0.0)
+                tmp = DiagonalMeasurementElement(
+                    ax, ref_d, study_d, decimals=elem.decimals,
+                    show_dx=elem.show_dx, show_dy=elem.show_dy, show_dist=elem.show_dist,
+                    show_slope=elem.show_slope, show_angle=elem.show_angle, show_inv_dx=elem.show_inv_dx,
+                )
+                txt = tmp.formatted_text()
+                if txt:
+                    mid = data_to_qt(ax, scale_midpoint(ax, ref_d[0], study_d[0], True), scale_midpoint(ax, ref_d[1], study_d[1], False), canvas_h, dpr)
+                    if mid is not None:
+                        draw_ghost_text_sprite(sc, painter, ax, figure, dpr, mid[0], mid[1] - 8.0 * pt_to_px, txt, elem.fontsize, elem.color, elem.alpha, is_dark, box_visible=elem.box_visible, box_outline=elem.box_outline, box_shape=elem.box_shape, box_linewidth=elem.box_linewidth, ha="center", va="bottom", multialignment="left", fontfamily="monospace", throttle_key="meas_d", bypass_throttle=bypass_throttle)
     elif isinstance(elem, MeasurementElement):
         cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
         if cur_d is not None:
@@ -673,6 +824,12 @@ def _paint_reposition_preview(
                 pct_decimals=elem.pct_decimals,
                 display_mode=elem.display_mode,
                 label_text=elem.label_text,
+                show_delta=elem.show_delta,
+                show_pct=elem.show_pct,
+                show_prefix=elem.show_prefix,
+                show_pivots=elem.show_pivots,
+                label_side=elem.label_side,
+                arrowstyle=elem.arrowstyle,
                 pt_to_px=pt_to_px,
                 throttle_key=None if rk == "move_bar" else f"meas_{rk}",
                 bypass_throttle=bypass_throttle,
@@ -724,7 +881,7 @@ def _paint_placement_preview(
             tx,
             ty,
             "Note",
-            10.0,
+            8.0,
             default_col,
             1.0,
             is_dark,
@@ -733,6 +890,65 @@ def _paint_placement_preview(
             ha="left",
             va="baseline",
         )
+    elif kind.startswith("shape_") and ctrl._points:
+        shape_name = kind[6:]
+        cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+        if cur_d is None:
+            return
+        painter.setPen(QtGui.QPen(gc, max(0.8, pt_to_px)))
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        if shape_name == "foci_ellipse":
+            for fp in ctrl._points:
+                qp = data_to_qt(ax, fp[0], fp[1], canvas_h, dpr)
+                if qp is not None:
+                    draw_ghost_marker(painter, qp[0], qp[1], "+", 5.0, gc, pt_to_px=pt_to_px)
+            if len(ctrl._points) == 1:
+                qp = data_to_qt(ax, ctrl._points[0][0], ctrl._points[0][1], canvas_h, dpr)
+                if qp is not None:
+                    painter.drawLine(QtCore.QLineF(qp[0], qp[1], tx, ty))
+            elif len(ctrl._points) == 2:
+                tmp = ShapeElement(ax, "foci_ellipse", ctrl._points[0], ctrl._points[1], cur_d)
+                qpts = [data_to_qt(ax, p[0], p[1], canvas_h, dpr) for p in tmp._perimeter_points(65)]
+                if all(p is not None for p in qpts):
+                    painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(p[0], p[1]) for p in qpts]))
+        elif shape_name == "triangle":
+            qpts = [data_to_qt(ax, v[0], v[1], canvas_h, dpr) for v in ctrl._points]
+            qpts = [p for p in qpts if p is not None] + [(tx, ty)]
+            if len(qpts) >= 2:
+                painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(p[0], p[1]) for p in qpts]))
+        else:
+            p0 = ctrl._points[0]
+            if shape_name == "circle":
+                r = max(1e-6, math.hypot(cur_d[0] - p0[0], cur_d[1] - p0[1]))
+                p1_eff = (p0[0] + r, p0[1] + r)
+                cp = data_to_qt(ax, p0[0], p0[1], canvas_h, dpr)
+                if cp is not None:
+                    draw_ghost_marker(painter, cp[0], cp[1], "+", 5.0, gc, pt_to_px=pt_to_px)
+            elif shape_name == "square":
+                h = max(1e-6, max(abs(cur_d[0] - p0[0]), abs(cur_d[1] - p0[1])))
+                p1_eff = (p0[0] + h, p0[1] + h)
+            else:
+                p1_eff = cur_d
+            x0, y0, w, h = shape_bounds(shape_name, p0, p1_eff)
+            q0 = data_to_qt(ax, x0, y0, canvas_h, dpr)
+            q1 = data_to_qt(ax, x0 + w, y0 + h, canvas_h, dpr)
+            if q0 is not None and q1 is not None:
+                rect = QtCore.QRectF(min(q0[0], q1[0]), min(q0[1], q1[1]), max(1.0, abs(q1[0] - q0[0])), max(1.0, abs(q1[1] - q0[1])))
+                if shape_name in ("oval", "circle"):
+                    painter.drawEllipse(rect)
+                else:
+                    painter.drawRect(rect)
+    elif kind in ("hspan", "vspan") and ctrl._points:
+        p0 = data_to_qt(ax, ctrl._points[0][0], ctrl._points[0][1], canvas_h, dpr)
+        if p0 is not None:
+            fill = QtGui.QColor(default_col)
+            fill.setAlphaF(0.18)
+            band = (
+                QtCore.QRectF(st.ax_x0, min(p0[1], ty), st.ax_x1 - st.ax_x0, max(1.0, abs(ty - p0[1])))
+                if kind == "hspan"
+                else QtCore.QRectF(min(p0[0], tx), st.ax_y0, max(1.0, abs(tx - p0[0])), st.ax_y1 - st.ax_y0)
+            )
+            painter.fillRect(band, fill)
     elif kind == "axline" and ctrl._points:
         pen = QtGui.QPen(gc, max(0.5, 0.75 * pt_to_px), QtCore.Qt.PenStyle.DashLine)
         _paint_draft_axline(
@@ -764,7 +980,7 @@ def _paint_placement_preview(
                 figure,
                 dpr,
                 lbl,
-                9.5,
+                8.0,
                 default_col,
                 1.0,
                 is_dark,
@@ -783,12 +999,21 @@ def _paint_placement_preview(
                         tail,
                         gc,
                         0.75,
-                        "->",
+                        "-|>",
                         pt_to_px=pt_to_px,
-                        mutation_scale=9.5,
+                        mutation_scale=8.0,
                         shrink=2.0 * pt_to_px,
                     )
                 blit_sprite(painter, sp, tx, ty, dpr)
+    elif kind == "measure_d" and ctrl._points:
+        cur_d = qt_to_data(ax, tx, ty, canvas_h, dpr)
+        p0 = data_to_qt(ax, ctrl._points[0][0], ctrl._points[0][1], canvas_h, dpr)
+        if p0 is not None and cur_d is not None:
+            draw_ghost_arrow(painter, (tx, ty), p0, gc, 0.75, "-|>", pt_to_px=pt_to_px, mutation_scale=10.0, shrink=0.0)
+            tmp = DiagonalMeasurementElement(ax, ctrl._points[0], cur_d)
+            mid = data_to_qt(ax, scale_midpoint(ax, ctrl._points[0][0], cur_d[0], True), scale_midpoint(ax, ctrl._points[0][1], cur_d[1], False), canvas_h, dpr)
+            if mid is not None:
+                draw_ghost_text_sprite(sc, painter, ax, figure, dpr, mid[0], mid[1] - 8.0 * pt_to_px, tmp.formatted_text(), 8.0, default_col, 1.0, is_dark, ha="center", va="bottom", multialignment="left", fontfamily="monospace")
     elif kind in ("measure_v", "measure_h") and ctrl._points:
         orientation = "vertical" if kind == "measure_v" else "horizontal"
         if len(ctrl._points) == 1:
@@ -844,6 +1069,52 @@ def paint_tool_preview(
         if ctrl._hovered_element is not None:
             is_dark = plot_is_dark(figure, (ctrl._hovered_element.axes,))
             ctrl._hovered_element.paint_highlight(painter, canvas_h, dpr, is_dark)
+        return
+
+    if ctrl.mode.startswith("extrema_"):
+        ln = ctrl._hovered_line
+        if ln is not None and ln.axes is not None:
+            st = ScaleTransform.from_axes(ln.axes, canvas_h, dpr)
+            if st is not None:
+                cache_key = (
+                    id(ln),
+                    canvas_size.width(),
+                    canvas_size.height(),
+                    dpr,
+                    ln.axes.get_xlim(),
+                    ln.axes.get_ylim(),
+                )
+                cached = getattr(ctrl, "_hovered_line_cache", None)
+                if cached is not None and cached[0] == cache_key:
+                    poly = cached[1]
+                else:
+                    try:
+                        disp = ln.get_transform().transform(np.asarray(ln.get_xydata(), dtype=np.float64))
+                    except (ValueError, TypeError):
+                        return
+                    if disp.shape[0] < 2:
+                        return
+                    pts = [
+                        QtCore.QPointF(float(x) / dpr, canvas_h - float(y) / dpr)
+                        for x, y in disp
+                        if math.isfinite(x) and math.isfinite(y)
+                    ]
+                    if len(pts) < 2:
+                        return
+                    poly = QtGui.QPolygonF(pts)
+                    ctrl._hovered_line_cache = (cache_key, poly)
+                is_dark = plot_is_dark(figure, (ln.axes,))
+                painter.save()
+                painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                painter.setClipRect(QtCore.QRectF(st.ax_x0, st.ax_y0, st.ax_x1 - st.ax_x0, st.ax_y1 - st.ax_y0))
+                halo = QtGui.QPen(MarkupElement._highlight_halo_color(is_dark), 5.5)
+                halo.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                halo.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(halo)
+                painter.drawPolyline(poly)
+                painter.setPen(MarkupElement._highlight_pen(is_dark, 1.5))
+                painter.drawPolyline(poly)
+                painter.restore()
         return
 
     pos = overlay.constrained_pos or overlay.cursor_pos

@@ -2,46 +2,46 @@ from matplotlib.backends.qt_compat import QtCore, QtGui, QtSvg
 
 THEMES = {
     "light": {
-        "app_bg": "#F4F6FA",
+        "app_bg": "#F4F4F5",
         "toolbar_bg": "#FFFFFF",
         "card_bg": "#FFFFFF",
-        "sidebar_bg": "#F8FAFC",
-        "surface_subtle": "#EEF2F7",
-        "border": "#E2E8F0",
-        "border_strong": "#CBD5E1",
-        "text_primary": "#0F172A",
-        "text_secondary": "#475569",
-        "text_muted": "#64748B",
-        "focus_blue": "#6366F1",
-        "accent": "#4F46E5",
-        "accent_soft": "#EEF2FF",
-        "hover_bg": "#F1F5F9",
-        "plot_hover_bg": "#E2EAF6",
-        "plot_selected_bg": "#DBE5FF",
-        "plot_selected_border": "#A5B4FC",
-        "badge_bg": "#E2E8F0",
-        "badge_text": "#475569",
+        "sidebar_bg": "#FAFAFA",
+        "surface_subtle": "#EFEFF1",
+        "border": "#E4E4E7",
+        "border_strong": "#D4D4D8",
+        "text_primary": "#18181B",
+        "text_secondary": "#52525B",
+        "text_muted": "#71717A",
+        "focus_blue": "#71717A",
+        "accent": "#18181B",
+        "accent_soft": "#E4E4E7",
+        "hover_bg": "#EFEFF1",
+        "plot_hover_bg": "#F0F0F2",
+        "plot_selected_bg": "#FAFAFA",
+        "plot_selected_border": "#FAFAFA",
+        "badge_bg": "#E4E4E7",
+        "badge_text": "#71717A",
     },
     "dark": {
-        "app_bg": "#0B1120",
-        "toolbar_bg": "#111827",
-        "card_bg": "#151F32",
-        "sidebar_bg": "#111827",
-        "surface_subtle": "#1E293B",
-        "border": "#1F2937",
-        "border_strong": "#334155",
-        "text_primary": "#F1F5F9",
-        "text_secondary": "#CBD5E1",
-        "text_muted": "#94A3B8",
-        "focus_blue": "#818CF8",
-        "accent": "#818CF8",
-        "accent_soft": "#1E1B4B",
-        "hover_bg": "#1E293B",
-        "plot_hover_bg": "#27354C",
-        "plot_selected_bg": "#2D3A72",
-        "plot_selected_border": "#6366F1",
-        "badge_bg": "#1E293B",
-        "badge_text": "#94A3B8",
+        "app_bg": "#101012",
+        "toolbar_bg": "#161618",
+        "card_bg": "#18181B",
+        "sidebar_bg": "#141416",
+        "surface_subtle": "#1F1F23",
+        "border": "#27272A",
+        "border_strong": "#3F3F46",
+        "text_primary": "#F4F4F5",
+        "text_secondary": "#A1A1AA",
+        "text_muted": "#8B8B94",
+        "focus_blue": "#A1A1AA",
+        "accent": "#F4F4F5",
+        "accent_soft": "#27272A",
+        "hover_bg": "#27272A",
+        "plot_hover_bg": "#1D1D20",
+        "plot_selected_bg": "#141416",
+        "plot_selected_border": "#141416",
+        "badge_bg": "#27272A",
+        "badge_text": "#8B8B94",
     },
 }
 
@@ -72,6 +72,7 @@ SVG_PATHS = {
     "measure": '<rect x="2" y="8" width="20" height="8" rx="1.5"/><line x1="6" y1="8" x2="6" y2="12"/><line x1="10" y1="8" x2="10" y2="11"/><line x1="14" y1="8" x2="14" y2="12"/><line x1="18" y1="8" x2="18" y2="11"/>',
     "measure_v": '<line x1="7" y1="4" x2="17" y2="4"/><line x1="7" y1="20" x2="17" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/><polyline points="9 7 12 4 15 7"/><polyline points="9 17 12 20 15 17"/>',
     "measure_h": '<line x1="4" y1="7" x2="4" y2="17"/><line x1="20" y1="7" x2="20" y2="17"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="7 9 4 12 7 15"/><polyline points="17 9 20 12 17 15"/>',
+    "measure_d": '<line x1="5" y1="19" x2="19" y2="5"/><polyline points="13 5 19 5 19 11"/><circle cx="5" cy="19" r="1.4"/><line x1="5" y1="19" x2="19" y2="19" stroke-dasharray="2.5 2"/>',
     "edit": '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
     "select": '<path d="M5 3l14 9-6 1.5L9.5 20z"/>',
     "move": '<polyline points="9 5 12 2 15 5"/><polyline points="9 19 12 22 15 19"/><polyline points="5 9 2 12 5 15"/><polyline points="19 9 22 12 19 15"/><line x1="12" y1="2" x2="12" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/>',
@@ -79,6 +80,19 @@ SVG_PATHS = {
     "delete_vertex": '<line x1="3" y1="16" x2="9.5" y2="12"/><line x1="14.5" y1="12" x2="21" y2="16"/><circle cx="12" cy="11" r="2.5"/><line x1="17" y1="4" x2="21" y2="8"/><line x1="21" y1="4" x2="17" y2="8"/>',
     "check": '<polyline points="20 6 9 17 4 12"/>',
     "close": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    "undo": '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+    "hspan": '<rect x="3" y="7" width="18" height="10" rx="1"/><line x1="3" y1="12" x2="21" y2="12" stroke-dasharray="2.5 2"/>',
+    "vspan": '<rect x="7" y="3" width="10" height="18" rx="1"/><line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="2.5 2"/>',
+    "chevron_left": '<polyline points="15 18 9 12 15 6"/>',
+    "chevron_right": '<polyline points="9 18 15 12 9 6"/>',
+    "shapes": '<rect x="3" y="3" width="8" height="8" rx="1"/><circle cx="17" cy="17" r="4"/>',
+    "rect": '<rect x="3" y="6" width="18" height="12" rx="1"/><circle cx="3" cy="18" r="1.5"/><circle cx="21" cy="6" r="1.5"/>',
+    "square": '<rect x="5" y="5" width="14" height="14" rx="1"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="5" r="1.5"/>',
+    "square_corners": '<rect x="5" y="5" width="14" height="14" rx="1"/><circle cx="5" cy="19" r="1.5"/><circle cx="19" cy="5" r="1.5"/>',
+    "oval": '<ellipse cx="12" cy="12" rx="9" ry="6"/><circle cx="12" cy="12" r="1.3"/><circle cx="21" cy="6" r="1.4"/>',
+    "foci_ellipse": '<ellipse cx="12" cy="12" rx="9" ry="6" transform="rotate(-20 12 12)"/><circle cx="7.5" cy="13.6" r="1.2"/><circle cx="16.5" cy="10.4" r="1.2"/><circle cx="9.95" cy="6.36" r="1.3"/>',
+    "circle": '<circle cx="12" cy="12" r="7.5"/><line x1="12" y1="12" x2="19.5" y2="12"/><circle cx="12" cy="12" r="1.3"/><circle cx="19.5" cy="12" r="1.4"/>',
+    "triangle": '<polygon points="12 4 21 19 3 19"/><circle cx="12" cy="4" r="1.4"/><circle cx="21" cy="19" r="1.4"/><circle cx="3" cy="19" r="1.4"/>',
 }
 
 def text_width(fm, text):
@@ -169,7 +183,7 @@ def build_stylesheet(theme_name):
         }}
         QToolButton#IconToolButton:checked {{
             background: {t["accent_soft"]};
-            border: 1px solid {t["accent"]};
+            border: 1px solid {t["border_strong"]};
         }}
         QToolButton#IconToolButton:focus {{
             background: {t["hover_bg"]};
@@ -204,7 +218,7 @@ def build_stylesheet(theme_name):
         QFrame#SearchBox {{
             background: {t["card_bg"]};
             border: 1px solid {t["border"]};
-            border-radius: 8px;
+            border-radius: 5px;
         }}
         QFrame#SearchBox[focused="true"] {{
             border: 1px solid {t["focus_blue"]};
@@ -213,60 +227,63 @@ def build_stylesheet(theme_name):
             background: transparent;
             border: none;
             color: {t["text_primary"]};
-            font-size: 12.5px;
+            font-size: 11.5px;
         }}
         QLabel#SidebarLabel {{
             color: {t["text_muted"]};
             background: transparent;
-            font-size: 11.5px;
-            font-weight: 600;
-            letter-spacing: 0.3px;
+            font-size: 10.5px;
+            font-weight: 500;
+            letter-spacing: 0.6px;
         }}
         QFrame#SegmentedControl {{
-            background: {t["surface_subtle"]};
-            border: 1px solid {t["border"]};
-            border-radius: 8px;
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid {t["border"]};
+            border-radius: 0;
         }}
         QPushButton#SegmentButton {{
             background: transparent;
             border: 1px solid transparent;
-            border-radius: 6px;
-            color: {t["text_secondary"]};
-            font-size: 12px;
-            font-weight: 500;
-            padding: 0 6px;
+            border-bottom: 1.5px solid transparent;
+            border-radius: 0;
+            color: {t["text_muted"]};
+            font-size: 11px;
+            font-weight: 400;
+            padding: 0 2px;
         }}
         QPushButton#SegmentButton:hover {{
             color: {t["text_primary"]};
+            background: {t["plot_hover_bg"]};
         }}
         QPushButton#SegmentButton:checked {{
-            background: {t["card_bg"]};
+            background: transparent;
             color: {t["text_primary"]};
-            font-weight: 600;
-            border: 1px solid {t["border"]};
+            font-weight: 500;
+            border: 1px solid transparent;
+            border-bottom: 1.5px solid {t["text_primary"]};
         }}
         QPushButton#SegmentButton:focus {{
-            border: 1px solid {t["focus_blue"]};
+            outline: none;
         }}
         QToolButton#SidebarToggleButton {{
             background: transparent;
-            border: 1px solid transparent;
-            border-radius: 5px;
+            border: none;
+            border-radius: 4px;
             color: {t["text_muted"]};
-            font-size: 11px;
-            font-weight: 500;
-            padding: 2px 6px;
+            font-size: 10.5px;
+            font-weight: 400;
+            padding: 1px 5px;
         }}
         QToolButton#SidebarToggleButton:hover {{
-            background: {t["hover_bg"]};
+            background: {t["plot_hover_bg"]};
             color: {t["text_primary"]};
         }}
         QToolButton#SidebarToggleButton:focus {{
-            border: 1px solid {t["focus_blue"]};
-            color: {t["text_primary"]};
+            outline: none;
         }}
         QToolButton#SidebarToggleButton:pressed {{
-            background: {t["card_bg"]};
+            background: {t["hover_bg"]};
             color: {t["text_primary"]};
         }}
         QFrame#SidebarDivider {{
@@ -274,15 +291,15 @@ def build_stylesheet(theme_name):
             border: none;
         }}
         QTreeWidget#PlotTree {{
-            background: {t["surface_subtle"]};
-            border: 1px solid {t["border"]};
-            border-radius: 8px;
+            background: {t["sidebar_bg"]};
+            border: none;
             outline: none;
-            font-size: 12.5px;
+            font-size: 12px;
             show-decoration-selected: 0;
         }}
         QTreeWidget#PlotTree:focus {{
-            border: 1px solid {t["focus_blue"]};
+            border: none;
+            outline: none;
         }}
         QTreeWidget#PlotTree::item {{
             border: none;
@@ -296,16 +313,16 @@ def build_stylesheet(theme_name):
         }}
         QScrollBar:vertical {{
             background: transparent;
-            width: 8px;
-            margin: 2px;
+            width: 6px;
+            margin: 1px;
         }}
         QScrollBar::handle:vertical {{
             background: {t["border_strong"]};
-            border-radius: 4px;
+            border-radius: 3px;
             min-height: 24px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {t["focus_blue"]};
+            background: {t["text_muted"]};
         }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
             height: 0px;
@@ -315,16 +332,16 @@ def build_stylesheet(theme_name):
         }}
         QScrollBar:horizontal {{
             background: transparent;
-            height: 8px;
-            margin: 2px;
+            height: 6px;
+            margin: 1px;
         }}
         QScrollBar::handle:horizontal {{
             background: {t["border_strong"]};
-            border-radius: 4px;
+            border-radius: 3px;
             min-width: 24px;
         }}
         QScrollBar::handle:horizontal:hover {{
-            background: {t["focus_blue"]};
+            background: {t["text_muted"]};
         }}
         QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
             width: 0px;

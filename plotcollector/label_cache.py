@@ -91,6 +91,7 @@ class _MplLabelSpriteCache:
         va: str = "baseline",
         multialignment: str = "left",
         fontfamily: str | None = None,
+        rotation: float = 0.0,
         throttle_key: str | None = None,
         bypass_throttle: bool = False,
     ) -> _LabelSprite | None:
@@ -111,6 +112,7 @@ class _MplLabelSpriteCache:
             va,
             multialignment,
             fontfamily,
+            round(float(rotation), 2),
             round(dpi, 2),
             round(float(dpr), 3),
         )
@@ -133,7 +135,7 @@ class _MplLabelSpriteCache:
             return self._last_throttle_sprite[throttle_key]
 
         sprite = self._render(
-            ax, figure, dpr, dpi, text, fontsize, color, alpha, box_visible, box_outline, box_shape, box_linewidth, ha, va, multialignment, fontfamily
+            ax, figure, dpr, dpi, text, fontsize, color, alpha, box_visible, box_outline, box_shape, box_linewidth, ha, va, multialignment, fontfamily, rotation
         )
         if sprite is None:
             return None
@@ -164,6 +166,7 @@ class _MplLabelSpriteCache:
         va: str,
         multialignment: str,
         fontfamily: str | None = None,
+        rotation: float = 0.0,
     ) -> _LabelSprite | None:
         bbox = build_label_bbox(ax, alpha, outline=box_outline, shape=box_shape, linewidth=box_linewidth) if box_visible else None
         for _attempt in range(2):
@@ -189,6 +192,7 @@ class _MplLabelSpriteCache:
                 ha=ha,
                 va=va,
                 multialignment=multialignment,
+                rotation=rotation,
                 bbox=bbox,
                 **({"fontfamily": fontfamily} if fontfamily is not None else {}),
             )

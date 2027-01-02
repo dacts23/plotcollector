@@ -101,13 +101,39 @@ _SEGMENT_ITEMS = (
     ("Title", "Title"),
 )
 _GROUP_NAME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
-_SIDEBAR_MIN_WIDTH = 250
+_SIDEBAR_MIN_WIDTH = 200
 _SIDEBAR_MAX_WIDTH = 420
-_SIDEBAR_DEFAULT_WIDTH = 300
+_SIDEBAR_DEFAULT_WIDTH = 240
 _PLOT_MIN_WIDTH = 460
 # Horizontal stage margins (12*2) + plot card margins (10*2) + 2px card border.
 _STAGE_CHROME_W = 46
 _STAGE_MIN_WIDTH = _PLOT_MIN_WIDTH + _STAGE_CHROME_W
+_COMP_SOURCE = QtGui.QPainter.CompositionMode.CompositionMode_Source
+_COMP_SOURCE_OVER = QtGui.QPainter.CompositionMode.CompositionMode_SourceOver
+_EVT_APP_DEACTIVATE = QtCore.QEvent.Type.ApplicationDeactivate
+_EVT_WIN_DEACTIVATE = QtCore.QEvent.Type.WindowDeactivate
+_EVT_KEY_PRESS = QtCore.QEvent.Type.KeyPress
+_EVT_KEY_RELEASE = QtCore.QEvent.Type.KeyRelease
+_EVT_SHORTCUT_OVERRIDE = QtCore.QEvent.Type.ShortcutOverride
+_EVT_MOVE = QtCore.QEvent.Type.Move
+_EVT_RESIZE = QtCore.QEvent.Type.Resize
+_EVT_SHOW = QtCore.QEvent.Type.Show
+_EVT_FOCUS_IN = QtCore.QEvent.Type.FocusIn
+_EVT_FOCUS_OUT = QtCore.QEvent.Type.FocusOut
+_EVT_ENABLED_CHANGE = QtCore.QEvent.Type.EnabledChange
+_WATCHED_EVENTS = frozenset((
+    _EVT_APP_DEACTIVATE,
+    _EVT_WIN_DEACTIVATE,
+    _EVT_KEY_PRESS,
+    _EVT_KEY_RELEASE,
+    _EVT_SHORTCUT_OVERRIDE,
+    _EVT_MOVE,
+    _EVT_RESIZE,
+    _EVT_SHOW,
+    _EVT_FOCUS_IN,
+    _EVT_FOCUS_OUT,
+    _EVT_ENABLED_CHANGE,
+))
 _TOOLBAR_ACTION_KEYS = (
     "home",
     "back",
@@ -185,6 +211,11 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._committed_key = None
         self._resize_snapshot = None
         self._resize_held = False
+        self._cached_buf_id = None
+        self._cached_buf_image = None
+        # Assumes figure patch opacity stays fixed after viewer startup.
+        self._is_opaque = self._check_figure_opaque(figure)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, self._is_opaque)
         self._resize_timer = QtCore.QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._commit_resize)
@@ -200,6 +231,16 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self.tool_overlay.stateChanged.connect(self._on_overlay_state_changed)
         self.tool_overlay.snapChanged.connect(self._sync_cursor)
 
+    @staticmethod
+    def _check_figure_opaque(figure):
+        if figure is None:
+            return False
+        alpha = figure.patch.get_alpha()
+        if alpha is not None and alpha < 1.0:
+            return False
+        fc = figure.patch.get_facecolor()
+        return len(fc) < 4 or fc[3] >= 1.0
+
     def _capture_snapshot(self):
         if self._resize_snapshot is not None or not hasattr(self, "renderer"):
             return
@@ -214,6 +255,26 @@ class _FigureCanvas(FigureCanvasQTAgg):
         ).copy()
         img.setDevicePixelRatio(self.device_pixel_ratio)
         self._resize_snapshot = img
+
+    def _invalidate_buffer_image(self):
+        self._cached_buf_id = None
+        self._cached_buf_image = None
+
+    def _buffer_image(self):
+        buf = self.buffer_rgba()
+        buf_key = (id(self.renderer), buf.shape[0], buf.shape[1], buf.strides[0], self.device_pixel_ratio)
+        if self._cached_buf_id != buf_key or self._cached_buf_image is None:
+            img = QtGui.QImage(
+                memoryview(buf),
+                buf.shape[1],
+                buf.shape[0],
+                buf.strides[0],
+                QtGui.QImage.Format.Format_RGBA8888,
+            )
+            img.setDevicePixelRatio(self.device_pixel_ratio)
+            self._cached_buf_id = buf_key
+            self._cached_buf_image = img
+        return self._cached_buf_image
 
     def _size_key(self, size):
         window = self.window()
@@ -234,13 +295,14 @@ class _FigureCanvas(FigureCanvasQTAgg):
             return
         if self._committed_key == key:
             self._resize_timer.stop()
-            self._resize_snapshot = None
+            if not self._resize_held:
+                self._resize_snapshot = None
             QtWidgets.QWidget.resizeEvent(self, event)
-            self.update()
             return
         if not hasattr(self, "renderer") or not self.isVisible():
             self._resize_timer.stop()
             self._resize_snapshot = None
+            self._invalidate_buffer_image()
             self._committed_key = key
             super().resizeEvent(event)
             return
@@ -249,7 +311,6 @@ class _FigureCanvas(FigureCanvasQTAgg):
         QtWidgets.QWidget.resizeEvent(self, event)
         if not self._resize_held:
             self._resize_timer.start(_RESIZE_DEBOUNCE_MS)
-        self.update()
 
     def set_resize_held(self, held):
         self._resize_held = held
@@ -271,6 +332,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
             self.update()
             return
         self._committed_key = key
+        self._invalidate_buffer_image()
         super().resizeEvent(QtGui.QResizeEvent(size, size))
         self.update()
 
@@ -301,6 +363,7 @@ class _FigureCanvas(FigureCanvasQTAgg):
         self._resize_snapshot = None
         self._resize_held = False
         self._draw_pending = False
+        self._invalidate_buffer_image()
 
     def _on_overlay_state_changed(self):
         if not self.tool_overlay.active:
@@ -396,38 +459,53 @@ class _FigureCanvas(FigureCanvasQTAgg):
         super().hideEvent(event)
 
     def paintEvent(self, event):
+        dirty = event.rect().intersected(self.rect())
+        if dirty.isEmpty():
+            return
         if self._resize_snapshot is not None:
             painter = QtGui.QPainter(self)
             try:
-                painter.eraseRect(event.rect())
-                painter.drawImage(self.rect(), self._resize_snapshot)
+                if self._is_opaque:
+                    painter.setCompositionMode(_COMP_SOURCE)
+                else:
+                    painter.eraseRect(dirty)
+                snap = self._resize_snapshot
+                rect = self.rect()
+                if dirty == rect or rect.width() <= 0 or rect.height() <= 0:
+                    painter.drawImage(rect, snap)
+                else:
+                    sx = snap.width() / rect.width()
+                    sy = snap.height() / rect.height()
+                    src = QtCore.QRectF(
+                        dirty.x() * sx,
+                        dirty.y() * sy,
+                        dirty.width() * sx,
+                        dirty.height() * sy,
+                    )
+                    painter.drawImage(QtCore.QRectF(dirty), snap, src)
             finally:
                 painter.end()
         else:
-            self._draw_idle()
+            if self._draw_pending:
+                self._draw_idle()
             if self.figure is not None and hasattr(self, "renderer"):
-                buf = self.buffer_rgba()
-                image = QtGui.QImage(
-                    memoryview(buf),
-                    buf.shape[1],
-                    buf.shape[0],
-                    buf.strides[0],
-                    QtGui.QImage.Format.Format_RGBA8888,
-                )
-                image.setDevicePixelRatio(self.device_pixel_ratio)
+                image = self._buffer_image()
                 painter = QtGui.QPainter(self)
                 try:
-                    painter.eraseRect(event.rect())
+                    if self._is_opaque:
+                        painter.setCompositionMode(_COMP_SOURCE)
+                    else:
+                        painter.eraseRect(dirty)
                     dpr = self.device_pixel_ratio
-                    dirty = event.rect().intersected(self.rect())
-                    if not dirty.isEmpty():
-                        src = QtCore.QRectF(
-                            dirty.x() * dpr,
-                            dirty.y() * dpr,
-                            dirty.width() * dpr,
-                            dirty.height() * dpr,
-                        )
-                        painter.drawImage(QtCore.QRectF(dirty), image, src)
+                    src = QtCore.QRectF(
+                        dirty.x() * dpr,
+                        dirty.y() * dpr,
+                        dirty.width() * dpr,
+                        dirty.height() * dpr,
+                    )
+                    painter.drawImage(QtCore.QRectF(dirty), image, src)
+                    if self._is_opaque:
+                        painter.setCompositionMode(_COMP_SOURCE_OVER)
                     self._draw_rect_callback(painter)
                     if self.tool_overlay.active:
                         self.tool_overlay.paint(
@@ -494,6 +572,7 @@ class _FigurePage(QtWidgets.QWidget):
             self._on_motion(self, event)
 
     def _handle_draw(self, _event):
+        self.canvas._invalidate_buffer_image()
         self.canvas.magnifier.on_figure_draw()
         if self.canvas.tool_overlay.active:
             self.canvas.tool_overlay.refresh_snap()
@@ -622,6 +701,7 @@ class _Viewer(QtWidgets.QMainWindow):
             self._tree.setCurrentItem(self._plot_items[0])
         else:
             self._sync_toolbar_state()
+        self._sync_plot_counter()
         self._sync_groups_toggle()
         self._tree.setFocus()
 
@@ -655,9 +735,13 @@ class _Viewer(QtWidgets.QMainWindow):
         )
         self._btn_save = self._make_tool_btn("Save figure", "Export figure")
         self._btn_copy = self._make_tool_btn("Copy figure", "Copy figure to clipboard")
+        self._btn_undo = self._make_tool_btn("Undo markup", "Undo last markup action (Ctrl+Z)")
         self._btn_clear_markup = self._make_tool_btn(
             "Clear all markup", "Delete all markup elements"
         )
+        self._markup_count_lbl = QtWidgets.QLabel()
+        self._markup_count_lbl.setObjectName("SidebarLabel")
+        self._markup_count_lbl.setVisible(False)
 
         self._btn_home.clicked.connect(lambda: self._call_mpl("home"))
         self._btn_back.clicked.connect(lambda: self._call_mpl("back"))
@@ -673,6 +757,7 @@ class _Viewer(QtWidgets.QMainWindow):
         )
         self._btn_save.clicked.connect(lambda: self._call_mpl("save_figure"))
         self._btn_copy.clicked.connect(self._copy_figure_to_clipboard)
+        self._btn_undo.clicked.connect(self._undo_markup)
         self._btn_clear_markup.clicked.connect(self._clear_all_markup)
 
         self._plot_toolbar_buttons = {
@@ -695,7 +780,9 @@ class _Viewer(QtWidgets.QMainWindow):
         for btn in (self._btn_subplots, self._btn_customize, self._btn_save, self._btn_copy):
             layout.addWidget(btn)
         layout.addWidget(self._make_vsep())
+        layout.addWidget(self._btn_undo)
         layout.addWidget(self._btn_clear_markup)
+        layout.addWidget(self._markup_count_lbl)
 
         layout.addStretch(1)
 
@@ -745,52 +832,57 @@ class _Viewer(QtWidgets.QMainWindow):
         sidebar = QtWidgets.QFrame()
         sidebar.setObjectName("Sidebar")
         self._sidebar = sidebar
-        sidebar.installEventFilter(self)
 
         sidebar_layout = QtWidgets.QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(14, 14, 14, 14)
-        sidebar_layout.setSpacing(12)
+        sidebar_layout.setContentsMargins(10, 10, 10, 8)
+        sidebar_layout.setSpacing(8)
 
         self._search_box = QtWidgets.QFrame()
         self._search_box.setObjectName("SearchBox")
         self._search_box.setProperty("focused", False)
-        self._search_box.setFixedHeight(34)
+        self._search_box.setFixedHeight(26)
         search_layout = QtWidgets.QHBoxLayout(self._search_box)
-        search_layout.setContentsMargins(10, 0, 10, 0)
-        search_layout.setSpacing(6)
+        search_layout.setContentsMargins(7, 0, 7, 0)
+        search_layout.setSpacing(5)
 
         self._search_icon_lbl = QtWidgets.QLabel()
-        self._search_icon_lbl.setFixedSize(14, 14)
+        self._search_icon_lbl.setFixedSize(12, 12)
         self._search_input = QtWidgets.QLineEdit()
         self._search_input.setObjectName("SearchInput")
         self._search_input.setAccessibleName("Filter plots")
-        self._search_input.setPlaceholderText("Filter plots… (Ctrl+F)")
+        self._search_input.setPlaceholderText("Filter… (Ctrl+F)")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.installEventFilter(self)
         self._search_input.textChanged.connect(self._filter_tree)
 
         search_layout.addWidget(self._search_icon_lbl)
         search_layout.addWidget(self._search_input, 1)
         sidebar_layout.addWidget(self._search_box)
 
-        names_label = QtWidgets.QLabel("Plot names")
-        names_label.setObjectName("SidebarLabel")
         self._names = _SegmentedControl(_SEGMENT_ITEMS)
-        names_label.setBuddy(self._names.buttons()[0])
-        sidebar_layout.addWidget(names_label)
         sidebar_layout.addWidget(self._names)
-
-        divider = QtWidgets.QFrame()
-        divider.setObjectName("SidebarDivider")
-        divider.setFixedHeight(1)
-        sidebar_layout.addWidget(divider)
 
         self._plots_header = QtWidgets.QWidget()
         plots_header_layout = QtWidgets.QHBoxLayout(self._plots_header)
-        plots_header_layout.setContentsMargins(0, 0, 0, 0)
-        plots_header_layout.setSpacing(6)
-        plots_label = QtWidgets.QLabel("Plots")
+        plots_header_layout.setContentsMargins(2, 2, 0, 0)
+        plots_header_layout.setSpacing(4)
+        plots_label = QtWidgets.QLabel("PLOTS")
         plots_label.setObjectName("SidebarLabel")
+        self._plot_counter = QtWidgets.QLabel()
+        self._plot_counter.setObjectName("SidebarLabel")
+        self._btn_prev_plot = QtWidgets.QToolButton()
+        self._btn_prev_plot.setObjectName("SidebarToggleButton")
+        self._btn_prev_plot.setAccessibleName("Previous plot")
+        self._btn_prev_plot.setToolTip("Previous plot (Up arrow)")
+        self._btn_prev_plot.setFixedSize(18, 18)
+        self._btn_prev_plot.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._btn_prev_plot.clicked.connect(lambda: self._step_plot(-1))
+        self._btn_next_plot = QtWidgets.QToolButton()
+        self._btn_next_plot.setObjectName("SidebarToggleButton")
+        self._btn_next_plot.setAccessibleName("Next plot")
+        self._btn_next_plot.setToolTip("Next plot (Down arrow)")
+        self._btn_next_plot.setFixedSize(18, 18)
+        self._btn_next_plot.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._btn_next_plot.clicked.connect(lambda: self._step_plot(1))
         self._groups_toggle = QtWidgets.QToolButton()
         self._groups_toggle.setObjectName("SidebarToggleButton")
         self._groups_toggle.setText("Collapse all")
@@ -801,9 +893,11 @@ class _Viewer(QtWidgets.QMainWindow):
         self._groups_toggle.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self._groups_toggle.clicked.connect(self._toggle_all_groups)
         plots_header_layout.addWidget(plots_label)
+        plots_header_layout.addWidget(self._plot_counter)
         plots_header_layout.addStretch(1)
         plots_header_layout.addWidget(self._groups_toggle)
-        self._plots_header.setVisible(False)
+        plots_header_layout.addWidget(self._btn_prev_plot)
+        plots_header_layout.addWidget(self._btn_next_plot)
         sidebar_layout.addWidget(self._plots_header)
 
         self._tree = _PlotTree()
@@ -823,6 +917,12 @@ class _Viewer(QtWidgets.QMainWindow):
         self._tree.itemCollapsed.connect(self._sync_groups_toggle)
         sidebar_layout.addWidget(self._tree, 1)
 
+        self._empty_lbl = QtWidgets.QLabel("No matching plots")
+        self._empty_lbl.setObjectName("SidebarLabel")
+        self._empty_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.setVisible(False)
+        sidebar_layout.addWidget(self._empty_lbl, 1)
+
         return sidebar
 
     def _make_tool_btn(self, accessible_name, tooltip, checkable=False):
@@ -835,7 +935,6 @@ class _Viewer(QtWidgets.QMainWindow):
         btn.setFixedSize(26, 26)
         btn.setIconSize(QtCore.QSize(15, 15))
         btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        btn.installEventFilter(self)
         self._sync_toolbar_button(btn)
         return btn
 
@@ -890,7 +989,7 @@ class _Viewer(QtWidgets.QMainWindow):
 
     def _sync_groups_toggle(self, *_args):
         has_groups = bool(self._groups)
-        self._plots_header.setVisible(has_groups)
+        self._groups_toggle.setVisible(has_groups)
         if not has_groups:
             return
         all_collapsed = all(
@@ -943,6 +1042,9 @@ class _Viewer(QtWidgets.QMainWindow):
         self._btn_customize.setIcon(make_svg_icon("customize", icon_color, 15))
         self._btn_save.setIcon(make_svg_icon("save", icon_color, 15))
         self._btn_copy.setIcon(make_svg_icon("copy", icon_color, 15))
+        self._btn_undo.setIcon(make_svg_icon("undo", icon_color, 15))
+        self._btn_prev_plot.setIcon(make_svg_icon("chevron_left", t["text_muted"], 12))
+        self._btn_next_plot.setIcon(make_svg_icon("chevron_right", t["text_muted"], 12))
         self._clear_btn_state = None
         self._sync_clear_markup_btn()
         self._btn_sidebar.setIcon(make_svg_icon("sidebar", icon_color, 15))
@@ -950,7 +1052,7 @@ class _Viewer(QtWidgets.QMainWindow):
             make_svg_icon("moon" if theme_name == "light" else "sun", icon_color, 15)
         )
         self._search_icon_lbl.setPixmap(
-            make_svg_pixmap("search", t["text_muted"], 14)
+            make_svg_pixmap("search", t["text_muted"], 12)
         )
 
         self._separator.set_colors(
@@ -994,6 +1096,7 @@ class _Viewer(QtWidgets.QMainWindow):
 
     def _end_sidebar_drag(self):
         self._resize_held = False
+        self._update_separator_description(self._sidebar.width())
         for page in self._pages.values():
             page.canvas.set_resize_held(False)
         self._schedule_prefetch()
@@ -1003,14 +1106,20 @@ class _Viewer(QtWidgets.QMainWindow):
             min(_SIDEBAR_DEFAULT_WIDTH, self._max_sidebar_width())
         )
 
-    def _set_sidebar_width(self, width):
-        self._sidebar.setFixedWidth(width)
-        min_w = (width if self._sidebar_visible else 0) + _STAGE_MIN_WIDTH
-        self.setMinimumWidth(min_w)
+    def _update_separator_description(self, width):
         self._separator.setAccessibleDescription(
             f"Plot list width: {width} pixels. Use Left and Right arrow keys to resize. "
             f"Double-click to reset to {_SIDEBAR_DEFAULT_WIDTH} pixels."
         )
+
+    def _set_sidebar_width(self, width):
+        if self._sidebar.width() != width:
+            self._sidebar.setFixedWidth(width)
+        min_w = (width if self._sidebar_visible else 0) + _STAGE_MIN_WIDTH
+        if self.minimumWidth() != min_w:
+            self.setMinimumWidth(min_w)
+        if not self._resize_held:
+            self._update_separator_description(width)
 
     def _select_item(self, current, _previous):
         if current is None:
@@ -1035,8 +1144,30 @@ class _Viewer(QtWidgets.QMainWindow):
         self._current_page = page
         self._stack.set_current(page)
         self._coord_lbl.setText("(x, y) = — , —")
+        self._sync_plot_counter()
         self._sync_toolbar_state()
         self._schedule_prefetch()
+
+    def _step_plot(self, step):
+        self._tree._select_adjacent_plot(step)
+
+    def _sync_plot_counter(self):
+        ordered = [
+            item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+            for item in self._tree.ordered_plot_items()
+        ]
+        total = len(ordered)
+        if total == 0:
+            self._plot_counter.setText("0 / 0")
+            pos = -1
+        elif self._current_index in ordered:
+            pos = ordered.index(self._current_index)
+            self._plot_counter.setText(f"{pos + 1} / {total}")
+        else:
+            pos = -1
+            self._plot_counter.setText(f"— / {total}")
+        self._btn_prev_plot.setEnabled(total > 1 and pos > 0)
+        self._btn_next_plot.setEnabled(total > 1 and 0 <= pos < total - 1)
 
     def _page_for(self, row):
         page = self._pages.get(row)
@@ -1145,6 +1276,15 @@ class _Viewer(QtWidgets.QMainWindow):
             QtWidgets.QApplication.clipboard().setImage(img)
             self._coord_lbl.setText("Copied to clipboard")
 
+    def _undo_markup(self):
+        if self._current_page is None:
+            return
+        ctrl = self._current_page.canvas.tool_controller
+        if ctrl.store.undo():
+            self._current_page.canvas.update()
+            self._coord_lbl.setText("Undone")
+            self._sync_clear_markup_btn()
+
     def _clear_all_markup(self):
         if self._current_page is None:
             return
@@ -1225,11 +1365,20 @@ class _Viewer(QtWidgets.QMainWindow):
         self._sync_clear_markup_btn()
 
     def _sync_clear_markup_btn(self):
-        has_markup = (
-            self._current_page is not None
-            and bool(self._current_page.canvas.tool_controller.store.elements)
+        store = (
+            self._current_page.canvas.tool_controller.store
+            if self._current_page is not None
+            else None
         )
+        count = len(store.elements) if store is not None else 0
+        has_markup = count > 0
+        can_undo = bool(store is not None and store.can_undo)
+        self._btn_undo.setEnabled(can_undo)
+        self._sync_toolbar_button(self._btn_undo)
         self._btn_clear_markup.setEnabled(has_markup)
+        self._markup_count_lbl.setVisible(has_markup)
+        if has_markup:
+            self._markup_count_lbl.setText(str(count))
         state = (self._theme, has_markup)
         if getattr(self, "_clear_btn_state", None) != state:
             self._clear_btn_state = state
@@ -1268,6 +1417,7 @@ class _Viewer(QtWidgets.QMainWindow):
 
     def _filter_tree(self, query):
         q = query.strip().lower()
+        total_visible = 0
         for i in range(self._tree.topLevelItemCount()):
             top_item = self._tree.topLevelItem(i)
             if top_item.data(0, _ROLE_IS_GROUP):
@@ -1285,11 +1435,17 @@ class _Viewer(QtWidgets.QMainWindow):
                     if match:
                         visible_children += 1
                 top_item.setHidden(visible_children == 0)
+                total_visible += visible_children
                 if q and visible_children > 0:
                     top_item.setExpanded(True)
             else:
                 match = not q or self._item_matches_query(top_item, q)
                 top_item.setHidden(not match)
+                if match:
+                    total_visible += 1
+        self._tree.setVisible(total_visible > 0)
+        self._empty_lbl.setVisible(total_visible == 0)
+        self._sync_plot_counter()
 
     def _item_matches_query(self, item, q):
         index = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
@@ -1307,17 +1463,15 @@ class _Viewer(QtWidgets.QMainWindow):
 
     def eventFilter(self, watched, event):
         etype = event.type()
-        if etype == QtCore.QEvent.Type.ApplicationDeactivate or (
-            etype == QtCore.QEvent.Type.WindowDeactivate and watched is self
+        if etype not in _WATCHED_EVENTS:
+            return False
+        if etype == _EVT_APP_DEACTIVATE or (
+            etype == _EVT_WIN_DEACTIVATE and watched is self
         ):
             if self._current_page is not None:
                 self._current_page.canvas.magnifier.deactivate()
         elif (
-            etype
-            in (
-                QtCore.QEvent.Type.KeyPress,
-                QtCore.QEvent.Type.ShortcutOverride,
-            )
+            etype in (_EVT_KEY_PRESS, _EVT_SHORTCUT_OVERRIDE)
             and self._current_page is not None
             and isinstance(watched, QtWidgets.QWidget)
             and watched.window() is self
@@ -1327,11 +1481,47 @@ class _Viewer(QtWidgets.QMainWindow):
             key = event.key()
             if (
                 not self._search_input.hasFocus()
+                and controller.mode == "edit"
+                and controller._hovered_element is not None
+                and key in (
+                    QtCore.Qt.Key.Key_Left,
+                    QtCore.Qt.Key.Key_Right,
+                    QtCore.Qt.Key.Key_Up,
+                    QtCore.Qt.Key.Key_Down,
+                )
+            ):
+                if etype == _EVT_SHORTCUT_OVERRIDE:
+                    event.accept()
+                    return True
+                step = 10.0 if (event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier) else 1.0
+                dx, dy = {
+                    QtCore.Qt.Key.Key_Left: (-step, 0.0),
+                    QtCore.Qt.Key.Key_Right: (step, 0.0),
+                    QtCore.Qt.Key.Key_Up: (0.0, -step),
+                    QtCore.Qt.Key.Key_Down: (0.0, step),
+                }[key]
+                if controller.on_nudge_key(dx, dy):
+                    self._current_page.canvas.update()
+                    return True
+            if (
+                not self._search_input.hasFocus()
+                and key == QtCore.Qt.Key.Key_D
+                and bool(event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier)
+            ):
+                if etype == _EVT_SHORTCUT_OVERRIDE:
+                    event.accept()
+                    return True
+                if controller.duplicate_element() is not None:
+                    self._current_page.canvas.update()
+                    self._coord_lbl.setText("Duplicated")
+                    return True
+            if (
+                not self._search_input.hasFocus()
                 and controller.mode in (None, "inspect", "edit")
                 and event.matches(QtGui.QKeySequence.StandardKey.Undo)
                 and controller.store.can_undo
             ):
-                if etype == QtCore.QEvent.Type.ShortcutOverride:
+                if etype == _EVT_SHORTCUT_OVERRIDE:
                     event.accept()
                     return True
                 if controller.store.undo():
@@ -1348,7 +1538,7 @@ class _Viewer(QtWidgets.QMainWindow):
                     (a := actions.get(k)) is not None and a.isChecked()
                     for k in ("pan", "zoom")
                 ):
-                    if etype == QtCore.QEvent.Type.ShortcutOverride:
+                    if etype == _EVT_SHORTCUT_OVERRIDE:
                         event.accept()
                         return True
                     return self._deactivate_pan_zoom()
@@ -1373,7 +1563,7 @@ class _Viewer(QtWidgets.QMainWindow):
                     return super().eventFilter(watched, event)
                 if key in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace) and controller.mode != "edit":
                     return super().eventFilter(watched, event)
-                if etype == QtCore.QEvent.Type.ShortcutOverride:
+                if etype == _EVT_SHORTCUT_OVERRIDE:
                     event.accept()
                     return True
                 if key == QtCore.Qt.Key.Key_Escape:
@@ -1397,7 +1587,7 @@ class _Viewer(QtWidgets.QMainWindow):
                     self._coord_lbl.setText(f"SNAP: {self._snap_mode}")
                 return True
             if is_left_ctrl_event(event):
-                if etype == QtCore.QEvent.Type.KeyPress and not event.isAutoRepeat():
+                if etype == _EVT_KEY_PRESS and not event.isAutoRepeat():
                     canvas = self._current_page.canvas
                     local = canvas.mapFromGlobal(QtGui.QCursor.pos())
                     if (
@@ -1413,7 +1603,7 @@ class _Viewer(QtWidgets.QMainWindow):
             ):
                 self._current_page.canvas.magnifier.deactivate()
         elif (
-            etype == QtCore.QEvent.Type.KeyRelease
+            etype == _EVT_KEY_RELEASE
             and self._current_page is not None
             and event.key() == QtCore.Qt.Key.Key_Control
             and not event.isAutoRepeat()
@@ -1421,26 +1611,26 @@ class _Viewer(QtWidgets.QMainWindow):
             self._current_page.canvas.magnifier.deactivate()
 
         if watched is getattr(self, "_sidebar", None) and etype in (
-            QtCore.QEvent.Type.Move,
-            QtCore.QEvent.Type.Resize,
-            QtCore.QEvent.Type.Show,
+            _EVT_MOVE,
+            _EVT_RESIZE,
+            _EVT_SHOW,
         ):
             self._position_separator()
         elif watched is getattr(self, "_search_input", None) and etype in (
-            QtCore.QEvent.Type.FocusIn,
-            QtCore.QEvent.Type.FocusOut,
+            _EVT_FOCUS_IN,
+            _EVT_FOCUS_OUT,
         ):
-            focused = etype == QtCore.QEvent.Type.FocusIn
+            focused = etype == _EVT_FOCUS_IN
             self._search_box.setProperty("focused", focused)
             self._search_box.style().unpolish(self._search_box)
             self._search_box.style().polish(self._search_box)
             self._search_box.update()
         elif (
-            etype == QtCore.QEvent.Type.EnabledChange
+            etype == _EVT_ENABLED_CHANGE
             and isinstance(watched, QtWidgets.QToolButton)
         ):
             self._sync_toolbar_button(watched)
-        return super().eventFilter(watched, event)
+        return False
 
     def resizeEvent(self, event):
         self._prefetch_timer.stop()

@@ -591,7 +591,8 @@ def test_editor_tab10_swatches_update_color_and_cancel_reverts(qapp):
     pt = PointElement(ax, 5.0, 5.0, color="#123456")
     pt.apply()
     dlg = ElementEditorDialog(pt, parent=canvas)
-    assert len(dlg._color_swatches) == 10
+    assert len(dlg._color_swatches) == 11
+    assert TAB10_COLORS[0] == "#000000"
     assert tuple(hx for hx, _btn in dlg._color_swatches) == TAB10_COLORS
 
     target_hex, target_btn = dlg._color_swatches[2]
@@ -1300,6 +1301,10 @@ def test_text_element_highlight_uses_actual_rendered_bounds(qapp):
             rects.append(QtCore.QRectF(rect))
             super().drawRect(rect)
 
+        def drawRoundedRect(self, rect, *args):
+            rects.append(QtCore.QRectF(rect))
+            super().drawRoundedRect(rect, *args)
+
     img = QtGui.QImage(canvas.width(), canvas.height(), QtGui.QImage.Format.Format_RGBA8888)
     p = _SpyPainter(img)
     tx.paint_highlight(p, h, dpr, False)
@@ -1657,3 +1662,425 @@ def test_dotted_label_tokens_do_not_crash_and_safe_parse_math():
     assert safe_parse_math(r"$\frac{1}{$", fig) is False
     assert safe_parse_math(r"\$100", fig) is True
     plt.close(fig)
+
+
+def test_text_element_rotation_and_editor_revert(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    t = TextElement(ax, (3.0, 4.0), text="Sloped note")
+    t.apply()
+    assert t.rotation == pytest.approx(0.0)
+    assert t.artists[0].get_rotation() == pytest.approx(0.0)
+
+    dlg = ElementEditorDialog(t, parent=canvas)
+    assert dlg._rotation_spin.value() == pytest.approx(0.0)
+    dlg._rotation_spin.setValue(45.0)
+    assert t.rotation == pytest.approx(45.0)
+    assert t.artists[0].get_rotation() == pytest.approx(45.0)
+
+    ctrl.start_reposition(t, "move")
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 5.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.cancel()
+
+    dlg.reject()
+    assert t.rotation == pytest.approx(0.0)
+    assert t.artists[0].get_rotation() == pytest.approx(0.0)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_axline_slope_defaults_off_and_handles_vertical_and_revert(qapp):
+    viewer, canvas, ax = _make_viewer(qapp)
+    line = AxLineElement(ax, (1.0, 2.0), (5.0, 10.0))
+    line.apply()
+    assert line.show_slope is False
+    assert len(line.artists) == 1
+    assert line.slope() == pytest.approx(2.0)
+
+    dlg = ElementEditorDialog(line, parent=canvas)
+    assert dlg._show_slope_chk.isChecked() is False
+    dlg._show_slope_chk.setChecked(True)
+    assert len(line.artists) == 2
+    assert line.artists[1].get_text() == "m = 2.000"
+    dlg._decimals_spin.setValue(1)
+    assert line.artists[1].get_text() == "m = 2.0"
+
+    dlg.reject()
+    assert line.show_slope is False
+    assert line.decimals == 3
+    assert len(line.artists) == 1
+
+    vline = AxLineElement(ax, (3.0, 1.0), (3.0, 9.0), show_slope=True)
+    vline.apply()
+    assert vline.slope() is None
+    assert vline.artists[1].get_text() == "m = \u221e"
+
+    # Move Slope moves only the slope label while leaving p1/p2 untouched.
+    ctrl = canvas.tool_controller
+    assert ("move_slope", "Move Slope") in vline.reposition_modes()
+    ctrl.store.add(vline)
+    ctrl.start_reposition(vline, "move_slope")
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 7.0, 6.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 7.0, 6.0, canvas))
+    assert vline.p1 == (3.0, 1.0)
+    assert vline.p2 == (3.0, 9.0)
+    assert vline.slope_pos[0] == pytest.approx(7.0, abs=1e-2)
+    assert vline.slope_pos[1] == pytest.approx(6.0, abs=1e-2)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_span_element_and_undo_button_with_markup_count(qapp):
+    from plotcollector.elements import SpanElement
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+    assert viewer._btn_undo.isEnabled() is False
+    assert viewer._markup_count_lbl.isVisible() is False
+
+    # Two-click horizontal band preserves axes limits and updates count/undo button
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    ctrl.start_tool("hspan")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 3.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 7.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 7.0, canvas))
+    assert ctrl.mode is None
+    band = ctrl.store.elements[-1]
+    assert isinstance(band, SpanElement)
+    assert band.orientation == "horizontal"
+    assert band.v0 == pytest.approx(3.0, abs=1e-2)
+    assert band.v1 == pytest.approx(7.0, abs=1e-2)
+    assert not hasattr(band, "show_label")
+    assert not hasattr(band, "fontsize")
+    assert ax.get_xlim() == xlim and ax.get_ylim() == ylim
+    assert getattr(band.artists[0], "_pc_non_snappable", False) is True
+    assert viewer._btn_undo.isEnabled() is True
+    assert viewer._markup_count_lbl.isVisible() is True
+    assert viewer._markup_count_lbl.text() == "1"
+
+    # Undo toolbar button removes band and clears count
+    viewer._btn_undo.click()
+    qapp.processEvents()
+    assert len(ctrl.store.elements) == 0
+    assert viewer._btn_undo.isEnabled() is False
+    assert viewer._markup_count_lbl.isVisible() is False
+
+    # Reposition Edge 2 on a vertical band + border line style control
+    vs = SpanElement(ax, "vertical", 2.0, 4.0, hatch="/", hatch_density=3)
+    vs.apply()
+    ctrl.store.add(vs)
+    assert vs.artists[0].get_hatch() == "///"
+    bdlg = ElementEditorDialog(vs, parent=canvas)
+    assert bdlg._span_ls_combo.isEnabled() is False
+    bdlg._span_bw_spin.setValue(1.5)
+    assert bdlg._span_ls_combo.isEnabled() is True
+    bdlg._span_ls_combo.setCurrentText("--")
+    assert vs.linestyle == "--"
+    # Border renders on the edge lines at full border opacity, independent of fill_alpha.
+    assert vs.artists[0].get_linewidth() == 0.0
+    assert vs.artists[1].get_linestyle() == "--"
+    assert vs.artists[1].get_alpha() == pytest.approx(1.0)
+    assert getattr(vs.artists[1], "_pc_invisible_snap", False) is False
+    bdlg._ok()
+    ctrl.start_reposition(vs, "move_end")
+    ctrl.on_left_click(_qt_pt(ax, 6.0, 5.0, canvas))
+    assert vs.v1 == pytest.approx(6.0, abs=1e-2)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_polygon_band_fill_patterns_and_primitive_shapes(qapp):
+    from plotcollector.elements import ShapeElement, SpanElement
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    # Polyline fill is grayed out until "Closed polygon" is checked
+    pl = PolylineElement(ax, [(1, 1), (4, 1), (2.5, 4)], closed=False)
+    pl.apply()
+    dlg = ElementEditorDialog(pl, parent=canvas)
+    assert dlg._fill_chk.isEnabled() is False
+    assert dlg._fill_hatch_combo.isEnabled() is False
+    dlg._closed_chk.setChecked(True)
+    assert dlg._fill_chk.isEnabled() is True
+    dlg._fill_chk.setChecked(True)
+    assert dlg._fill_hatch_combo.isEnabled() is True
+    dlg._fill_alpha_spin.setValue(0.35)
+    assert dlg._fill_density_spin.isEnabled() is False
+    dlg._fill_hatch_combo.setCurrentIndex(1)  # "/"
+    assert dlg._fill_density_spin.isEnabled() is True
+    dlg._fill_density_spin.setValue(4)
+    assert pl.fill_enabled is True
+    assert pl.fill_alpha == pytest.approx(0.35)
+    assert pl.hatch == "/"
+    assert pl.hatch_density == 4
+    assert len(pl.artists) == 2
+    assert pl.artists[1].get_hatch() == "////"
+    assert getattr(pl.artists[1], "_pc_non_snappable", False) is True
+    dlg.reject()
+    assert pl.closed is False and pl.fill_enabled is False and len(pl.artists) == 1
+
+    # SpanElement supports fill toggle, alpha, and hatch pattern
+    sp = SpanElement(ax, "horizontal", 2.0, 5.0, fill_alpha=0.25, hatch="x")
+    sp.apply()
+    assert sp.artists[0].get_hatch() == "x"
+    assert sp.artists[0].get_alpha() == pytest.approx(0.25)
+
+    # All 5 primitive shapes place via real geometry, preserve axes limits, and expose Fill controls
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    for s in ("rect", "square", "oval", "circle"):
+        ctrl.start_tool(f"shape_{s}")
+        ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+        canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 6.0, canvas))
+        assert not canvas.grab().isNull()
+        ctrl.on_left_click(_qt_pt(ax, 5.0, 6.0, canvas))
+        el = ctrl.store.elements[-1]
+        assert isinstance(el, ShapeElement) and el.shape == s
+        assert ax.get_xlim() == xlim and ax.get_ylim() == ylim
+        assert getattr(el.artists[-1], "_pc_markup", False) is True
+        if s == "circle":
+            assert el.center == pytest.approx((2.0, 2.0), abs=1e-2)
+            assert el.radius == pytest.approx(5.0, abs=1e-2)
+            ctrl.start_reposition(el, "move_radius")
+            ctrl.on_left_click(_qt_pt(ax, 2.0, 4.0, canvas))
+            assert el.radius == pytest.approx(2.0, abs=1e-2)
+        elif s == "oval":
+            assert el.center == pytest.approx((2.0, 2.0), abs=1e-2)
+            assert el.rx == pytest.approx(3.0, abs=1e-2)
+            assert el.ry == pytest.approx(4.0, abs=1e-2)
+        elif s == "square":
+            assert el.center == pytest.approx((2.0, 2.0), abs=1e-2)
+            assert el.side == pytest.approx(8.0, abs=1e-2)
+        else:
+            assert el.rect_width == pytest.approx(3.0, abs=1e-2)
+            assert el.rect_height == pytest.approx(4.0, abs=1e-2)
+
+    # Triangle places via 3 vertices and supports moving individual vertices + fill/hatch
+    ctrl.start_tool("shape_triangle")
+    ctrl.on_left_click(_qt_pt(ax, 1.0, 1.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 2.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 3.0, 7.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 3.0, 7.0, canvas))
+    sh = ctrl.store.elements[-1]
+    assert isinstance(sh, ShapeElement) and sh.shape == "triangle"
+    assert sh.vertices[2] == pytest.approx((3.0, 7.0), abs=1e-2)
+    sdlg = ElementEditorDialog(sh, parent=canvas)
+    sdlg._fill_chk.setChecked(True)
+    sdlg._fill_hatch_combo.setCurrentIndex(3)  # "x"
+    sdlg._ok()
+    assert len(sh.artists) == 4 and sh.artists[0].get_hatch() == "x"
+    ctrl.start_reposition(sh, "move_v2")
+    ctrl.on_left_click(_qt_pt(ax, 8.0, 7.0, canvas))
+    assert sh.p2 == pytest.approx((8.0, 7.0), abs=1e-2)
+
+    # Foci ellipse: classic 3-4-5 check (foci (-3, 0), (3, 0), point (0, 4) -> a=5, b=4, angle=0)
+    ctrl.start_tool("shape_foci_ellipse")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 5.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 8.0, 5.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 8.0, 5.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 5.0, 9.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 9.0, canvas))
+    fe = ctrl.store.elements[-1]
+    assert isinstance(fe, ShapeElement) and fe.shape == "foci_ellipse"
+    cx, cy, a, b, angle_deg = fe.foci_params()
+    assert (cx, cy) == pytest.approx((5.0, 5.0), abs=1e-2)
+    assert a == pytest.approx(5.0, abs=1e-2)
+    assert b == pytest.approx(4.0, abs=1e-2)
+    assert angle_deg == pytest.approx(0.0, abs=1e-1)
+    assert len(fe.artists[-1].get_xdata()) == 3  # center + both foci snappable
+
+    # Corner-to-corner square keeps Corner 1 anchored and produces equal side lengths
+    ctrl.start_tool("shape_square_corners")
+    ctrl.on_left_click(_qt_pt(ax, 1.0, 2.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 4.0, 7.0, canvas))
+    sc = ctrl.store.elements[-1]
+    assert isinstance(sc, ShapeElement) and sc.shape == "square_corners"
+    assert sc._bounds() == pytest.approx((1.0, 2.0, 5.0, 5.0), abs=1e-2)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_find_snap_hits_band_edges_primitives_and_arrow_ends(qapp):
+    from plotcollector.elements import MeasurementElement, ShapeElement, SpanElement
+    from plotcollector.snap import find_snap
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    ax.lines[0].set_visible(False)
+    ch, dpr = float(canvas.height()), float(canvas.device_pixel_ratio)
+    cache = canvas.magnifier._spatial
+
+    # Band snaps to edge line, not interior
+    band = SpanElement(ax, "horizontal", 2.0, 8.0, fill_alpha=0.2)
+    band.apply()
+    canvas.draw()
+    p_edge = _qt_pt(ax, 5.0, 2.0, canvas)
+    p_mid = _qt_pt(ax, 5.0, 5.0, canvas)
+    hit_edge = find_snap(canvas.figure, p_edge.x(), p_edge.y(), canvas.size(), dpr, cache, mode="ALL")
+    assert hit_edge is not None and hit_edge.is_markup is True and hit_edge.y_data == pytest.approx(2.0, abs=1e-2)
+    assert find_snap(canvas.figure, p_mid.x(), p_mid.y(), canvas.size(), dpr, cache, mode="ALL") is None
+
+    # Circle snaps to center and perimeter, and ignores empty bounding-box corner in hit_test
+    circle = ShapeElement(ax, "circle", (5.0, 5.0), (7.0, 7.0))
+    circle.apply()
+    canvas.draw()
+    p_center = _qt_pt(ax, 5.0, 5.0, canvas)
+    p_rim = _qt_pt(ax, 7.0, 5.0, canvas)
+    p_corner = _qt_pt(ax, 7.0, 7.0, canvas)
+    hit_c = find_snap(canvas.figure, p_center.x(), p_center.y(), canvas.size(), dpr, cache, mode="ALL")
+    hit_r = find_snap(canvas.figure, p_rim.x(), p_rim.y(), canvas.size(), dpr, cache, mode="ALL")
+    assert hit_c is not None and (hit_c.x_data, hit_c.y_data) == pytest.approx((5.0, 5.0), abs=1e-2)
+    assert hit_r is not None and (hit_r.x_data, hit_r.y_data) == pytest.approx((7.0, 5.0), abs=1e-2)
+    assert circle.hit_test(p_corner.x(), p_corner.y(), ch, dpr) is None
+
+    # Measurement snaps only to arrow endpoints (not witness line) and handles empty label hit_test
+    m = MeasurementElement(ax, "vertical", (1.0, 1.0), (1.0, 9.0), 9.0, show_delta=False, show_pct=False)
+    m.apply()
+    canvas.draw()
+    p_end = _qt_pt(ax, 9.0, 9.0, canvas)
+    p_wit = _qt_pt(ax, 4.0, 9.0, canvas)
+    hit_end = find_snap(canvas.figure, p_end.x(), p_end.y(), canvas.size(), dpr, cache, mode="ALL")
+    assert hit_end is not None and (hit_end.x_data, hit_end.y_data) == pytest.approx((9.0, 9.0), abs=1e-2)
+    assert find_snap(canvas.figure, p_wit.x(), p_wit.y(), canvas.size(), dpr, cache, mode="ALL") is None
+    assert m.hit_test(p_end.x(), p_end.y(), ch, dpr) is not None
+
+    # Fill color button updates live when stroke color changes and fill_color is unset
+    dlg = ElementEditorDialog(circle, parent=canvas)
+    assert dlg._fill_color_btn.text().lower() == circle.color.lower()
+    dlg._select_color("#000000")
+    assert dlg._fill_color_btn.text() == "#000000"
+    dlg.reject()
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_engineer_tools_diagonal_duplicate_nudge_style_copy_extrema(qapp):
+    from plotcollector.elements import DiagonalMeasurementElement, PointElement
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    ctrl = canvas.tool_controller
+
+    # 1. Diagonal 2-point measurement (3-4-5 triangle -> dx=3, dy=4, d=5, m=1.333, theta=53.1)
+    ctrl.start_tool("measure_d")
+    ctrl.on_left_click(_qt_pt(ax, 1.0, 2.0, canvas))
+    canvas.tool_overlay.update_cursor(_qt_pt(ax, 4.0, 6.0, canvas))
+    assert not canvas.grab().isNull()
+    ctrl.on_left_click(_qt_pt(ax, 4.0, 6.0, canvas))
+    dm = ctrl.store.elements[-1]
+    assert isinstance(dm, DiagonalMeasurementElement)
+    mt = dm.metrics()
+    assert mt["dx"] == pytest.approx(3.0, abs=1e-2)
+    assert mt["dy"] == pytest.approx(4.0, abs=1e-2)
+    assert mt["dist"] == pytest.approx(5.0, abs=1e-2)
+    assert mt["angle"] == pytest.approx(53.13, abs=0.2)
+    assert dm.fontsize == pytest.approx(8.0)
+
+    # Toggle slope/angle/inv_dx in editor
+    dlg = ElementEditorDialog(dm, parent=canvas)
+    dlg._show_slope_chk.setChecked(True)
+    dlg._show_angle_chk.setChecked(True)
+    dlg._show_inv_dx_chk.setChecked(True)
+    assert "m  =" in dm.formatted_text()
+    assert "\u03b8  =" in dm.formatted_text()
+    assert "1/\u0394x =" in dm.formatted_text()
+    dlg._ok()
+
+    # 2. Copy readout to clipboard
+    copied = ctrl.copy_element_readout(dm)
+    assert "5.000" in copied
+    assert QtWidgets.QApplication.clipboard().text() == copied
+
+    # 3. Duplicate element
+    clone = ctrl.duplicate_element(dm)
+    assert clone is not None and clone is not dm
+    assert clone in ctrl.store.elements
+    assert clone.ref[0] != dm.ref[0]
+
+    # 4. Style memory carries color & fontsize onto next measurement
+    dm.color = "#000000"
+    dm.fontsize = 11.0
+    ctrl._remember_style(dm)
+    ctrl.start_tool("measure_d")
+    ctrl.on_left_click(_qt_pt(ax, 2.0, 2.0, canvas))
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 5.0, canvas))
+    dm2 = ctrl.store.elements[-1]
+    assert dm2.color == "#000000"
+    assert dm2.fontsize == pytest.approx(11.0)
+
+    # 5. Arrow-key nudge in edit mode shifts element and records Undo
+    before_x = dm2.ref[0]
+    ctrl.start_tool("edit")
+    ctrl._hovered_element = dm2
+    assert ctrl.on_nudge_key(10.0, 0.0) is True
+    assert dm2.ref[0] > before_x
+    assert ctrl.store.undo() is True
+    assert dm2.ref[0] == pytest.approx(before_x)
+
+    # 6. Mark extrema (min, max, p2p) on plotted diagonal line
+    n_before = len(ctrl.store.elements)
+    ctrl.mark_curve_extrema(ax.lines[0], "minmax")
+    assert len(ctrl.store.elements) == n_before + 2
+    assert isinstance(ctrl.store.elements[-1], PointElement)
+    ctrl.mark_curve_extrema(ax.lines[0], "p2p")
+    assert len(ctrl.store.elements) == n_before + 3
+
+    # 7. Pivots default off and toggle on; Curves menu removed; Mark Extrema only appears when clicking a curve
+    assert dm.show_pivots is False
+    assert dm.artists[0].get_alpha() == 0.0
+    dm_dlg = ElementEditorDialog(dm, parent=canvas)
+    assert dm_dlg._show_pivots_chk.isChecked() is False
+    dm_dlg._show_pivots_chk.setChecked(True)
+    assert dm.artists[0].get_alpha() == pytest.approx(1.0)
+    dm_dlg.reject()
+    assert dm.show_pivots is False
+
+    # Mark Extrema is always listed in menu when plot has data curves; picking it enters curve-selection mode
+    menu = ctrl.build_context_menu(_qt_pt(ax, 1.0, 9.0, canvas), parent=canvas)
+    texts = [a.text() for a in menu.actions() if a.text()]
+    assert "Curves" not in texts
+    assert "Mark Extrema" in texts
+    assert "Axes" in texts
+    assert not any("JSON" in t or "Save Markup" in t or "Load Markup" in t for t in texts)
+
+    # Interactive curve-pick flow: hover visibly highlights curve, click marks max on that exact curve
+    n_pre = len(ctrl.store.elements)
+    ctrl.start_tool("extrema_max")
+    before_img = canvas.grab().toImage()
+    ctrl.on_mouse_move(_qt_pt(ax, 5.0, 5.0, canvas))
+    assert ctrl._hovered_line is ax.lines[0]
+    after_img = canvas.grab().toImage()
+    assert after_img != before_img
+    ctrl.on_left_click(_qt_pt(ax, 5.0, 5.0, canvas))
+    assert ctrl.mode is None
+    assert len(ctrl.store.elements) == n_pre + 1
+
+    # All-NaN curve must not crash curve picking
+    nan = float("nan")
+    ax.plot([nan, nan], [nan, nan])
+    assert ctrl._pick_data_line(_qt_pt(ax, 5.0, 5.0, canvas)) is ax.lines[0]
+
+    # Undo clears _last_element when the referenced element is removed
+    ctrl.store.undo()
+    assert ctrl._last_element is None
+
+    # Minor Grid menu check tracks actual minor gridlines (not just ticks)
+    ax.minorticks_on()
+    ax.grid(False, which="minor")
+    ax.grid(True, which="major")
+    gmenu = ctrl.build_context_menu(_qt_pt(ax, 1.0, 9.0, canvas), parent=canvas)
+    axes_sub = next(a.menu() for a in gmenu.actions() if a.text() == "Axes")
+    minor_act = next(a for a in axes_sub.actions() if a.text() == "Minor Grid")
+    assert minor_act.isChecked() is False
+
+    viewer.close()
+    qapp.processEvents()

@@ -256,17 +256,22 @@ def test_dropdown_and_search_show_a_visible_focus_indicator(qapp):
     viewer.show()
     qapp.processEvents()
 
-    for focus_target, grab_target in (
-        (viewer._names.buttons()[0], viewer._names.buttons()[0]),
-        (viewer._search_input, viewer._search_box),
-    ):
-        viewer.setFocus()
-        qapp.processEvents()
-        unfocused = grab_target.grab().toImage()
-        focus_target.setFocus()
-        qapp.processEvents()
-        focused = grab_target.grab().toImage()
-        assert focused != unfocused
+    # Search input keeps a subtle focus border; tab strip buttons stay free of box highlights.
+    viewer.setFocus()
+    qapp.processEvents()
+    unfocused = viewer._search_box.grab().toImage()
+    viewer._search_input.setFocus()
+    qapp.processEvents()
+    focused = viewer._search_box.grab().toImage()
+    assert focused != unfocused
+
+    viewer.setFocus()
+    qapp.processEvents()
+    seg = viewer._names.buttons()[0]
+    seg_unfocused = seg.grab().toImage()
+    seg.setFocus()
+    qapp.processEvents()
+    assert seg.grab().toImage() == seg_unfocused
 
 
 def test_disabled_toolbar_buttons_are_visually_dimmed(qapp):
@@ -449,14 +454,10 @@ def test_sidebar_handle_is_keyboard_operable_and_named(qapp):
 
 def test_naming_dropdown_has_an_accessible_label(qapp):
     viewer = pc._Viewer(make_collected_figures("First", "Second"))
-    label = next(
-        label
-        for label in viewer.findChildren(QtWidgets.QLabel)
-        if label.text() == "Plot names"
-    )
 
-    assert label.buddy() is viewer._names.buttons()[0]
     assert viewer._names.accessibleName() == "Plot names"
+    assert viewer._names.accessibleDescription()
+    assert all(btn.accessibleName() for btn in viewer._names.buttons())
 
 
 def test_plot_items_show_and_update_full_name_tooltips(qapp):
@@ -686,8 +687,26 @@ def test_plot_groups_toggle_is_hidden_when_there_are_no_groups(qapp):
     viewer.show()
     qapp.processEvents()
 
-    assert viewer._plots_header.isVisible() is False
+    assert viewer._plots_header.isVisible() is True
     assert viewer._groups_toggle.isVisible() is False
+    assert viewer._plot_counter.text() == "1 / 2"
+    viewer._btn_next_plot.click()
+    qapp.processEvents()
+    assert viewer._plot_counter.text() == "2 / 2"
+    viewer._btn_prev_plot.click()
+    qapp.processEvents()
+    assert viewer._plot_counter.text() == "1 / 2"
+
+    viewer._search_input.setText("zzz-no-match")
+    qapp.processEvents()
+    assert viewer._empty_lbl.isVisible() is True
+    assert viewer._tree.isVisible() is False
+    assert viewer._plot_counter.text() == "0 / 0"
+    viewer._search_input.setText("")
+    qapp.processEvents()
+    assert viewer._empty_lbl.isVisible() is False
+    assert viewer._tree.isVisible() is True
+    assert viewer._plot_counter.text() == "1 / 2"
     viewer.close()
     qapp.processEvents()
 
@@ -729,7 +748,7 @@ def test_double_clicking_separator_resets_sidebar_width(qapp):
     qapp.processEvents()
     viewer._resize_sidebar(-80)
     qapp.processEvents()
-    assert viewer._sidebar.width() == 380
+    assert viewer._sidebar.width() == 320
     handle = viewer._separator
 
     QtTest.QTest.mouseDClick(
@@ -737,7 +756,7 @@ def test_double_clicking_separator_resets_sidebar_width(qapp):
     )
     qapp.processEvents()
 
-    assert viewer._sidebar.width() == 300
+    assert viewer._sidebar.width() == 240
     assert "Double-click" in handle.accessibleDescription()
 
 
@@ -760,7 +779,7 @@ def test_sidebar_handle_emphasizes_on_hover(qapp):
     assert handle.grab().toImage() == normal
 
 
-def test_tree_delegate_uses_surface_background_and_blue_selection(qapp):
+def test_tree_delegate_uses_minimal_neutral_selection(qapp):
     figures = collect_figures(
         {"title": "First", "group": "Group"},
         {"title": "Second", "group": "Group"},
@@ -773,35 +792,23 @@ def test_tree_delegate_uses_surface_background_and_blue_selection(qapp):
     qapp.processEvents()
     selected_rect = tree.visualItemRect(viewer._plot_items[0])
     selected_image = tree.viewport().grab().toImage()
-    surface = viewer._theme_colors["surface_subtle"].name()
-    accent = viewer._theme_colors["accent"].name()
-    accent_soft = viewer._theme_colors["accent_soft"].name()
-    selected_bg = viewer._theme_colors["plot_selected_bg"].name()
+    sidebar_bg = viewer._theme_colors["sidebar_bg"].name()
     hover_bg = viewer._theme_colors["plot_hover_bg"].name()
-    badge_bg = viewer._theme_colors["badge_bg"].name()
+    border = viewer._theme_colors["border"].name()
+    text_primary = viewer._theme_colors["text_primary"].name()
     y = selected_rect.center().y()
-    assert selected_image.pixelColor(selected_rect.left() + 6, y).name() == selected_bg
-    assert selected_bg != surface
-    assert selected_bg != viewer._theme_colors["card_bg"].name()
-    row_colors = {
-        selected_image.pixelColor(x, y).name()
-        for x in range(selected_rect.left() + 4, selected_rect.right() - 4, 2)
-    }
-    assert accent not in row_colors
-    assert accent_soft not in row_colors
-    assert (
-        selected_image.pixelColor(5, selected_image.height() - 10).name()
-        == surface
-    )
+    # Selected row has no background highlight fill — matches sidebar canvas.
+    assert selected_image.pixelColor(selected_rect.right() - 6, y).name() == sidebar_bg
+    # Selected bar sits strictly inside item rect with light guide above/below (no dark tail).
+    bar_x = selected_rect.left() + 1
+    assert selected_image.pixelColor(bar_x, y).name() == text_primary
+    assert selected_image.pixelColor(bar_x + 1, y).name() == text_primary
+    assert selected_image.pixelColor(bar_x, selected_rect.top() + 2).name() == border
+    assert selected_image.pixelColor(bar_x + 1, selected_rect.top() + 2).name() == sidebar_bg
+    # Selected row keeps normal font weight (never bold).
+    assert viewer._tree_delegate._plot_font.weight() == QtGui.QFont.Weight.Normal
 
-    group_rect = tree.visualItemRect(tree.topLevelItem(0))
-    gy = group_rect.center().y()
-    group_colors = {
-        selected_image.pixelColor(x, gy).name()
-        for x in range(group_rect.right() - 36, group_rect.right() - 6)
-    }
-    assert badge_bg in group_colors
-
+    # Unselected hovered row gets a subtle neutral hover highlight.
     hovered_rect = tree.visualItemRect(viewer._plot_items[1])
     hover_pos = hovered_rect.center()
     hover_event = QtGui.QMouseEvent(
@@ -816,33 +823,22 @@ def test_tree_delegate_uses_surface_background_and_blue_selection(qapp):
     qapp.processEvents()
     hovered_image = tree.viewport().grab().toImage()
     hover_y = hovered_rect.center().y()
-    assert (
-        hovered_image.pixelColor(hovered_rect.left() + 6, hover_y).name()
-        == hover_bg
-    )
-    assert hover_bg != surface
+    assert hovered_image.pixelColor(hovered_rect.right() - 6, hover_y).name() == hover_bg
 
-    border = viewer._theme_colors["border"].name()
-    focus_blue = viewer._theme_colors["focus_blue"].name()
+    # No focus box highlight around the plot list itself or the Collapse all button.
     viewer.setFocus()
     qapp.processEvents()
     unfocused = tree.grab().toImage()
-    unfocused_top = {
-        unfocused.pixelColor(unfocused.width() // 2, y).name()
-        for y in range(3)
-    }
-    assert border in unfocused_top
-
     tree.setFocus()
     qapp.processEvents()
-    focused = tree.grab().toImage()
-    focused_top = {
-        focused.pixelColor(focused.width() // 2, y).name()
-        for y in range(3)
-    }
-    assert focused != unfocused
-    assert focus_blue in focused_top
-    assert accent not in focused_top
+    assert tree.grab().toImage() == unfocused
+
+    viewer.setFocus()
+    qapp.processEvents()
+    toggle_unfocused = viewer._groups_toggle.grab().toImage()
+    viewer._groups_toggle.setFocus()
+    qapp.processEvents()
+    assert viewer._groups_toggle.grab().toImage() == toggle_unfocused
     viewer.close()
     qapp.processEvents()
 
@@ -856,7 +852,7 @@ def test_separator_hairline_sits_at_the_plot_edge(qapp):
     border = viewer._theme_colors["border"].name()
 
     assert handle.geometry().right() + 1 == viewer._sidebar.x()
-    assert viewer._tree.x() == 14
+    assert viewer._tree.x() == 10
     assert image.pixelColor(handle.width() - 1, image.height() // 2).name() == border
 
 

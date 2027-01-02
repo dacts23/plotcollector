@@ -84,10 +84,10 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     assert lbl.get_ha() == "left"
     assert lbl.get_va() == "center"
     assert lbl._multialignment == "left"
-    assert lbl.get_fontsize() == pytest.approx(7.5)
+    assert lbl.get_fontsize() == pytest.approx(8.0)
     assert lbl.get_fontfamily() == ["monospace"]
-    assert m.formatted_text() == "\u0394y = +1.000\n     +25.00%"
-    assert lbl.get_text() == "\u0394y = +1.000\n     +25.00%"
+    assert m.formatted_text() == "+1.000\n+25.00%"
+    assert lbl.get_text() == "+1.000\n+25.00%"
     line1, line2 = m.formatted_text().splitlines()
     assert line1.index("+") == line2.index("+")
 
@@ -95,21 +95,21 @@ def test_three_click_vertical_measurement_positive_negative_and_zero_ref(qapp):
     m_neg = MeasurementElement(ax, "vertical", (2.0, 8.0), (6.0, 6.0), 8.0)
     assert m_neg.delta() == pytest.approx(-2.0)
     assert m_neg.pct_delta() == pytest.approx(-25.0)
-    assert m_neg.formatted_text() == "\u0394y = -2.000\n     -25.00%"
+    assert m_neg.formatted_text() == "-2.000\n-25.00%"
     n1, n2 = m_neg.formatted_text().splitlines()
     assert n1.index("-") == n2.index("-")
 
     # Zero reference: no division by zero
     m_zero = MeasurementElement(ax, "vertical", (2.0, 0.0), (6.0, 5.0), 8.0)
     assert m_zero.pct_delta() is None
-    assert m_zero.formatted_text() == "\u0394y = +5.000"
+    assert m_zero.formatted_text() == "+5.000"
     m_zero.display_mode = "pct"
     assert m_zero.formatted_text() == "N/A"
 
     # Identical ref == study (zero-length bar) must not crash apply()
     m_same = MeasurementElement(ax, "vertical", (2.0, 5.0), (6.0, 5.0), 8.0)
     m_same.apply()
-    assert m_same.formatted_text() == "\u0394y = +0.000\n     +0.00%"
+    assert m_same.formatted_text() == "+0.000\n+0.00%"
 
     viewer.close()
     qapp.processEvents()
@@ -135,7 +135,7 @@ def test_three_click_horizontal_measurement(qapp):
     assert lbl.get_ha() == "center"
     assert lbl.get_va() == "bottom"
     assert lbl._multialignment == "left"
-    assert m.formatted_text() == "\u0394x = +2.000\n     +50.00%"
+    assert m.formatted_text() == "+2.000\n+50.00%"
 
     viewer.close()
     qapp.processEvents()
@@ -150,31 +150,56 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     ctrl.store.add(m)
 
     dlg = ElementEditorDialog(m, parent=canvas)
-    # Default is "both", box_visible is True, and box_outline is False
-    assert dlg._display_combo.currentData() == "both"
+    # Default: Delta and % checked, prefix off; box_visible True; box_outline False; side Right
+    assert dlg._show_delta_chk.isChecked() is True
+    assert dlg._show_pct_chk.isChecked() is True
+    assert dlg._show_prefix_chk.isChecked() is False
+    assert dlg._label_side_combo.currentData() == "right"
     assert dlg._box_chk.isChecked() is True
     assert dlg._outline_chk.isChecked() is False
     assert dlg._outline_width_spin.isEnabled() is False
     assert dlg._box_shape_combo.isEnabled() is True
+    assert m.artists[-1].get_text() == "+1.000\n+25.00%"
+
+    # Check prefix -> adds "Δy = "
+    dlg._show_prefix_chk.setChecked(True)
+    assert m.show_prefix is True
     assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
+    dlg._show_prefix_chk.setChecked(False)
 
-    # Switch to Delta only
-    dlg._display_combo.setCurrentIndex(1)
+    # Uncheck % -> Delta only
+    dlg._show_pct_chk.setChecked(False)
     assert m.display_mode == "delta"
-    assert m.artists[-1].get_text() == "\u0394y = +1.000"
+    assert m.artists[-1].get_text() == "+1.000"
 
-    # Switch to % only
-    dlg._display_combo.setCurrentIndex(2)
+    # Check %, uncheck Delta -> % only (prefix checkbox disables)
+    dlg._show_pct_chk.setChecked(True)
+    dlg._show_delta_chk.setChecked(False)
     assert m.display_mode == "pct"
+    assert dlg._show_prefix_chk.isEnabled() is False
     assert m.artists[-1].get_text() == "+25.00%"
 
+    # Uncheck both -> empty label, no crash
+    dlg._show_pct_chk.setChecked(False)
+    assert m.display_mode == "none"
+    assert m.formatted_text() == ""
+
     # Back to both and change delta/percent decimals
-    dlg._display_combo.setCurrentIndex(0)
+    dlg._show_delta_chk.setChecked(True)
+    dlg._show_pct_chk.setChecked(True)
     dlg._decimals_spin.setValue(1)
     dlg._pct_decimals_spin.setValue(3)
-    assert m.artists[-1].get_text() == "\u0394y = +1.0\n     +25.000%"
+    assert m.artists[-1].get_text() == "+1.0\n+25.000%"
 
-    # Enable box outline and switch shape (square / rounded / pill); label stays beside bar
+    # Switch label side to Left (LHS of vertical arrow)
+    dlg._label_side_combo.setCurrentIndex(1)
+    assert m.label_side == "left"
+    assert m.artists[-1].get_ha() == "right"
+    assert m.artists[-1].get_va() == "center"
+    assert m.artists[-1]._multialignment == "right"
+    assert m.artists[-1].get_position() == (-8, 0)
+
+    # Enable box outline and switch shape (square / rounded / pill); label stays on left
     dlg._outline_chk.setChecked(True)
     assert m.artists[-1].get_bbox_patch() is not None
     assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(0.5)
@@ -182,10 +207,10 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     dlg._outline_width_spin.setValue(1.5)
     assert m.box_linewidth == pytest.approx(1.5)
     assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(1.5)
-    assert m.artists[-1].get_ha() == "left"
+    assert m.artists[-1].get_ha() == "right"
     assert m.artists[-1].get_va() == "center"
-    assert m.artists[-1]._multialignment == "left"
-    assert m.artists[-1].get_position() == (8, 0)
+    assert m.artists[-1]._multialignment == "right"
+    assert m.artists[-1].get_position() == (-8, 0)
     for idx, expected_shape in ((1, "square"), (0, "rounded"), (2, "pill")):
         dlg._box_shape_combo.setCurrentIndex(idx)
         assert m.box_shape == expected_shape
@@ -194,6 +219,8 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     # Cancel reverts everything cleanly
     dlg.reject()
     assert m.display_mode == "both"
+    assert m.show_prefix is False
+    assert m.label_side == "right"
     assert m.decimals == 3
     assert m.pct_decimals == 2
     assert m.box_visible is True
@@ -202,7 +229,14 @@ def test_editor_display_modes_decimals_cancel_and_delete(qapp):
     assert m.box_linewidth == pytest.approx(0.5)
     assert m.artists[-1].get_bbox_patch() is not None
     assert m.artists[-1].get_bbox_patch().get_linewidth() == pytest.approx(0.0)
-    assert m.artists[-1].get_text() == "\u0394y = +1.000\n     +25.00%"
+    assert m.artists[-1].get_text() == "+1.000\n+25.00%"
+
+    # Horizontal measurement supports Bottom side
+    mh = MeasurementElement(ax, "horizontal", (1.0, 2.0), (5.0, 6.0), 7.0, label_side="bottom")
+    mh.apply()
+    assert mh.artists[-1].get_ha() == "center"
+    assert mh.artists[-1].get_va() == "top"
+    assert mh.artists[-1].get_position() == (0, -8)
 
     # Delete removes all artists
     ctrl.store.remove(m)
@@ -374,17 +408,30 @@ def test_measurement_preview_clipping_custom_template_and_offscreen_hit(qapp):
     m = ctrl.store.elements[-1]
     assert isinstance(m, MeasurementElement)
 
-    # Arrow patch must be clipped to axes bbox with annotation_clip=False
+    # Arrow patch must be clipped to axes bbox with annotation_clip=False, one-sided toward study
     arrow = m.artists[3]
     assert arrow.get_annotation_clip() is False
     assert arrow.arrow_patch is not None
     assert arrow.arrow_patch.get_clip_on() is True
+    assert arrow.xy == pytest.approx((8.0, 5.0), abs=1e-5)
+    assert arrow.arrowprops["arrowstyle"] == "-|>"
+    assert m.artists[0].get_linewidth() >= 0.85
+    caps = m.artists[4]
+    assert caps.get_marker() == "_"
+    assert getattr(caps, "_pc_markup", False) is True
+    assert getattr(caps, "_pc_non_snappable", False) is False
+    assert list(caps.get_xdata()) == pytest.approx([8.0, 8.0])
+    assert list(caps.get_ydata()) == pytest.approx([4.0, 5.0])
 
-    # Custom template disables Display dropdown in editor & renders during reposition preview
+    # Custom template disables auto checkboxes in editor & renders during reposition preview
     dlg = ElementEditorDialog(m, parent=canvas)
-    assert dlg._display_combo.isEnabled() is True
+    assert dlg._show_delta_chk.isEnabled() is True
+    assert dlg._show_pct_chk.isEnabled() is True
+    assert dlg._show_prefix_chk.isEnabled() is True
     dlg._text_edit.setText("d={delta} / {pct}")
-    assert dlg._display_combo.isEnabled() is False
+    assert dlg._show_delta_chk.isEnabled() is False
+    assert dlg._show_pct_chk.isEnabled() is False
+    assert dlg._show_prefix_chk.isEnabled() is False
     assert m.artists[-1].get_text() == "d=+1.000 / +25.00%"
     dlg._ok()
 
@@ -705,6 +752,32 @@ def test_axis_lock_does_not_extend_finite_two_point_dynamic_line(qapp):
     assert hit is not None
     assert hit[2] == pytest.approx(6.0, abs=1e-6)
     assert hit[3] == pytest.approx(8.0, abs=1e-6)
+
+    viewer.close()
+    qapp.processEvents()
+
+
+def test_callout_anchor_point_defaults_off_and_toggles_in_editor(qapp):
+    from plotcollector.elements import CalloutElement
+
+    viewer, canvas, ax = _make_viewer(qapp)
+    co = CalloutElement(ax, (2.0, 3.0), (5.0, 6.0), text="Peak")
+    co.apply()
+    assert co.show_point is False
+    assert len(co.artists) == 1
+
+    dlg = ElementEditorDialog(co, parent=canvas)
+    assert dlg._show_point_chk.isChecked() is False
+    dlg._show_point_chk.setChecked(True)
+    assert co.show_point is True
+    assert len(co.artists) == 2
+    assert getattr(co.artists[1], "_pc_markup", False) is True
+    assert co.artists[1].get_xdata()[0] == pytest.approx(2.0)
+    assert co.artists[1].get_ydata()[0] == pytest.approx(3.0)
+
+    dlg.reject()
+    assert co.show_point is False
+    assert len(co.artists) == 1
 
     viewer.close()
     qapp.processEvents()

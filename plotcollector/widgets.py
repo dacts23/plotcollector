@@ -137,30 +137,86 @@ class _PlotTree(QtWidgets.QTreeWidget):
 
 
 class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
+    _ROW_HEIGHT = 24
+    _ALIGN_LEFT_VCENTER = (
+        QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft
+    )
+    _ALIGN_RIGHT_VCENTER = (
+        QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignRight
+    )
+    _NO_PEN = QtCore.Qt.PenStyle.NoPen
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.theme_name = "light"
+        self._theme_name = "light"
+        self._colors = {}
+        self._chevron_pen = None
+        self._group_font = None
+        self._plot_font = None
+        self._count_font = None
+        self._count_fm = None
+        self._font_key = None
+        self.set_theme("light")
+
+    @property
+    def theme_name(self):
+        return self._theme_name
+
+    @theme_name.setter
+    def theme_name(self, name):
+        self.set_theme(name)
+
+    def set_theme(self, name):
+        self._theme_name = name
+        t = THEMES[name]
+        self._colors = {
+            "text_primary": QtGui.QColor(t["text_primary"]),
+            "text_secondary": QtGui.QColor(t["text_secondary"]),
+            "text_muted": QtGui.QColor(t["text_muted"]),
+            "border": QtGui.QColor(t["border"]),
+            "plot_hover_bg": QtGui.QColor(t["plot_hover_bg"]),
+        }
+        self._chevron_pen = QtGui.QPen(
+            self._colors["text_muted"],
+            1.4,
+            QtCore.Qt.PenStyle.SolidLine,
+            QtCore.Qt.PenCapStyle.RoundCap,
+            QtCore.Qt.PenJoinStyle.RoundJoin,
+        )
+
+    def _ensure_fonts(self, base_font):
+        key = (base_font.family(), base_font.pointSizeF(), base_font.pixelSize())
+        if self._font_key == key:
+            return
+        self._font_key = key
+        self._plot_font = QtGui.QFont(base_font)
+        self._plot_font.setWeight(_FONT_WEIGHT.Normal)
+        self._group_font = QtGui.QFont(base_font)
+        self._group_font.setWeight(_FONT_WEIGHT.Medium)
+        self._count_font = QtGui.QFont(base_font)
+        if base_font.pointSize() > 0:
+            self._count_font.setPointSize(max(7, base_font.pointSize() - 1))
+        self._count_font.setWeight(_FONT_WEIGHT.Normal)
+        self._count_fm = QtGui.QFontMetrics(self._count_font)
 
     def paint(self, painter, option, index):
-        t = THEMES[self.theme_name]
+        self._ensure_fonts(option.font)
+        colors = self._colors
         is_group = bool(index.data(_ROLE_IS_GROUP))
-        painter.save()
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-
-        rect = option.rect.adjusted(2, 2, -6, -2)
-        is_selected = bool(option.state & _STYLE_STATE.State_Selected)
-        is_hovered = bool(option.state & _STYLE_STATE.State_MouseOver)
-
-        if is_selected and not is_group:
-            painter.setPen(QtGui.QPen(QtGui.QColor(t["plot_selected_border"]), 1))
-            painter.setBrush(QtGui.QColor(t["plot_selected_bg"]))
-            painter.drawRoundedRect(rect, 7, 7)
-        elif is_hovered:
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(t["plot_hover_bg"]))
-            painter.drawRoundedRect(rect, 7, 7)
-
+        rect = option.rect
+        state = option.state
+        is_selected = bool(state & _STYLE_STATE.State_Selected)
+        is_hovered = bool(state & _STYLE_STATE.State_MouseOver)
         text = str(index.data(QtCore.Qt.ItemDataRole.DisplayRole) or "")
+
+        painter.save()
+        if is_hovered and (is_group or not is_selected):
+            hover_rect = rect.adjusted(0, 1, -2, -1)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            painter.setPen(self._NO_PEN)
+            painter.setBrush(colors["plot_hover_bg"])
+            painter.drawRoundedRect(hover_rect, 4, 4)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
 
         if is_group:
             tree = self.parent()
@@ -169,98 +225,88 @@ class _PlotTreeDelegate(QtWidgets.QStyledItemDelegate):
                 if isinstance(tree, QtWidgets.QTreeView)
                 else False
             )
-            cx = rect.left() + 10
-            cy = rect.center().y()
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            painter.setPen(self._chevron_pen)
+            cx = rect.left() + 8.0
+            cy = rect.center().y() + 0.5
             if expanded:
-                arrow = QtGui.QPolygonF(
-                    [
-                        QtCore.QPointF(cx - 3.5, cy - 2.0),
-                        QtCore.QPointF(cx + 3.5, cy - 2.0),
-                        QtCore.QPointF(cx, cy + 2.5),
-                    ]
+                painter.drawPolyline(
+                    QtGui.QPolygonF(
+                        (
+                            QtCore.QPointF(cx - 3.0, cy - 1.5),
+                            QtCore.QPointF(cx, cy + 1.8),
+                            QtCore.QPointF(cx + 3.0, cy - 1.5),
+                        )
+                    )
                 )
             else:
-                arrow = QtGui.QPolygonF(
-                    [
-                        QtCore.QPointF(cx - 2.0, cy - 3.5),
-                        QtCore.QPointF(cx + 2.5, cy),
-                        QtCore.QPointF(cx - 2.0, cy + 3.5),
-                    ]
+                painter.drawPolyline(
+                    QtGui.QPolygonF(
+                        (
+                            QtCore.QPointF(cx - 1.5, cy - 3.0),
+                            QtCore.QPointF(cx + 1.8, cy),
+                            QtCore.QPointF(cx - 1.5, cy + 3.0),
+                        )
+                    )
                 )
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(t["text_muted"]))
-            painter.drawPolygon(arrow)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
 
             count = index.data(_ROLE_COUNT)
-            badge_font = None
-            badge_rect = None
-            right_pad = 8
+            right_pad = 6
             if count is not None:
-                badge_font = QtGui.QFont(option.font)
-                badge_font.setPointSize(max(7, option.font.pointSize() - 1))
-                badge_font.setWeight(_FONT_WEIGHT.Medium)
-                fm = QtGui.QFontMetrics(badge_font)
                 count_text = str(count)
-                badge_w = max(22, int(text_width(fm, count_text)) + 12)
-                badge_rect = QtCore.QRect(
-                    rect.right() - badge_w - 4, rect.center().y() - 9, badge_w, 18
+                count_w = int(text_width(self._count_fm, count_text)) + 6
+                count_rect = QtCore.QRect(
+                    rect.right() - count_w - 6, rect.top(), count_w, rect.height()
                 )
-                right_pad = badge_w + 12
+                painter.setFont(self._count_font)
+                painter.setPen(colors["text_muted"])
+                painter.drawText(count_rect, self._ALIGN_RIGHT_VCENTER, count_text)
+                right_pad = count_w + 12
 
-            font = QtGui.QFont(option.font)
-            font.setWeight(_FONT_WEIGHT.DemiBold)
-            painter.setFont(font)
-            painter.setPen(QtGui.QColor(t["text_primary"]))
-
-            text_rect = rect.adjusted(22, 0, -right_pad, 0)
-            elided = painter.fontMetrics().elidedText(
-                text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
-            )
-            painter.drawText(
-                text_rect,
-                QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
-                elided,
-            )
-
-            if badge_rect is not None:
-                painter.setPen(QtCore.Qt.PenStyle.NoPen)
-                painter.setBrush(QtGui.QColor(t["badge_bg"]))
-                painter.drawRoundedRect(badge_rect, 9, 9)
-                painter.setFont(badge_font)
-                painter.setPen(QtGui.QColor(t["badge_text"]))
-                painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, str(count))
-        else:
-            font = QtGui.QFont(option.font)
-            font.setWeight(
-                _FONT_WEIGHT.DemiBold
-                if is_selected
-                else _FONT_WEIGHT.Medium
-                if is_hovered
-                else _FONT_WEIGHT.Normal
-            )
-            painter.setFont(font)
+            painter.setFont(self._group_font)
             painter.setPen(
-                QtGui.QColor(
-                    t["text_primary"]
-                    if is_selected or is_hovered
-                    else t["text_secondary"]
-                )
+                colors["text_primary"] if is_hovered else colors["text_secondary"]
             )
-            text_rect = rect.adjusted(10, 0, -8, 0)
+            text_rect = rect.adjusted(18, 0, -right_pad, 0)
             elided = painter.fontMetrics().elidedText(
                 text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
             )
-            painter.drawText(
-                text_rect,
-                QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
-                elided,
+            painter.drawText(text_rect, self._ALIGN_LEFT_VCENTER, elided)
+        else:
+            has_parent = index.parent().isValid()
+            bar_x = rect.left() + 1
+            if has_parent:
+                if is_selected:
+                    # Keep light guide continuous above/below the single 2px tick; draw all inside rect.
+                    painter.fillRect(bar_x, rect.top(), 1, 5, colors["border"])
+                    painter.fillRect(bar_x, rect.top() + 5, 2, rect.height() - 10, colors["text_primary"])
+                    painter.fillRect(bar_x, rect.bottom() - 4, 1, 5, colors["border"])
+                else:
+                    painter.fillRect(bar_x, rect.top(), 1, rect.height(), colors["border"])
+            elif is_selected:
+                painter.fillRect(bar_x, rect.top() + 5, 2, rect.height() - 10, colors["text_primary"])
+
+            painter.setFont(self._plot_font)
+            painter.setPen(
+                colors["text_primary"]
+                if is_selected or is_hovered
+                else colors["text_muted"]
             )
+            text_left = rect.left() + 10
+            text_rect = QtCore.QRect(
+                text_left, rect.top(), max(0, rect.right() - text_left - 6), rect.height()
+            )
+            elided = painter.fontMetrics().elidedText(
+                text, QtCore.Qt.TextElideMode.ElideRight, text_rect.width()
+            )
+            painter.drawText(text_rect, self._ALIGN_LEFT_VCENTER, elided)
 
         painter.restore()
 
     def sizeHint(self, option, index):
         base = super().sizeHint(option, index)
-        return QtCore.QSize(base.width(), 32)
+        return QtCore.QSize(base.width(), self._ROW_HEIGHT)
 
 
 class _SegmentedControl(QtWidgets.QFrame):
@@ -278,8 +324,8 @@ class _SegmentedControl(QtWidgets.QFrame):
             "Choose how plot names are built; missing fields fall back to Auto"
         )
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self._group = QtWidgets.QButtonGroup(self)
         self._group.setExclusive(True)
@@ -296,7 +342,7 @@ class _SegmentedControl(QtWidgets.QFrame):
                 QtWidgets.QSizePolicy.Policy.Expanding,
                 QtWidgets.QSizePolicy.Policy.Fixed,
             )
-            btn.setFixedHeight(26)
+            btn.setFixedHeight(22)
             btn.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
             btn.setAccessibleName(value)
             help_text = _NAMING_HELP.get(value, "")
